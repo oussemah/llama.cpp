@@ -9,9 +9,14 @@
 extern "C" {
 #endif
 
+#define GGML_MOE_CACHE_MAX_DEVICES 16
+
 struct ggml_moe_cache_config {
     size_t budget_bytes;
     size_t reserve_bytes;
+    // per-physical-device budget caps in bytes, indexed by physical device id;
+    // 0 = fall back to budget_bytes for that device
+    size_t budget_bytes_devices[GGML_MOE_CACHE_MAX_DEVICES];
     size_t minimum_slab_bytes;
     size_t min_expert_bytes;
     // 0 lets each selected device raise or lower the admission floor.

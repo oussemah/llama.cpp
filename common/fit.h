@@ -50,7 +50,10 @@ common_moe_cache_fit_result common_moe_cache_plan_fit(
         size_t reserve_bytes,
         size_t budget_bytes,
         int min_devices,
-        size_t minimum_slab_bytes = 0);
+        size_t minimum_slab_bytes = 0,
+        // per-physical-device budget caps in bytes, indexed by physical device id;
+        // 0 = fall back to budget_bytes for that device
+        const size_t * budget_bytes_devices = nullptr);
 
 enum common_params_fit_status {
     COMMON_PARAMS_FIT_STATUS_SUCCESS = 0, // found allocations that are projected to fit

@@ -37,7 +37,9 @@ void ggml_moe_cache_register(const void * owner) {
 #include <new>
 #include <set>
 #include <string>
+#include <sys/mman.h>
 #include <thread>
+#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -138,6 +140,7 @@ struct moe_cache_config {
     bool enabled = true;
     bool automatic = true;
     size_t budget_mb = 0;
+    size_t budget_mb_devices[GGML_MOE_CACHE_MAX_DEVICES] = {};
     size_t reserve_mb = 3072;
     size_t minimum_slab_bytes = moe_cache_slab_bytes_auto_min;
     size_t min_expert_bytes = moe_cache_expert_bytes_pre_ampere_min;
@@ -158,6 +161,8 @@ struct moe_cache_config {
     bool force_dedicated_mmv = false;
     int overlap_cpu_rows = -1;
     bool overlap_cpu_rows_explicit = false;
+    bool mlock = true;
+    int elite_pct = 20;
     std::string fail_stage;
 };
 
@@ -181,6 +186,7 @@ struct moe_cache_device {
     std::vector<moe_cache_shape> shapes;
     std::unordered_map<const void *, moe_cache_seen_tensor> seen_tensors;
     std::unordered_map<moe_cache_key, moe_cache_demand, moe_cache_key_hash> demand_count;
+    std::unordered_map<moe_cache_key, size_t, moe_cache_key_hash> mlocked_experts;
     size_t visits_since_new_tensor = 0;
     bool budget_ready = false;
     bool budget_registered = false;
@@ -218,6 +224,9 @@ struct moe_cache_device {
     long long fills = 0;
     long long fill_failures = 0;
     long long evictions = 0;
+    long long promotions = 0;
+    long long elite_skips = 0;
+    long long mlock_failures = 0;
     long long insert_skips = 0;
     long long admission_skips = 0;
     long long dispatch_failures = 0;
@@ -465,7 +474,10 @@ static size_t moe_cache_budget_claim(
     const int remaining_participants = std::max(
             state.participants - state.prepared, 1);
     size_t claim = unclaimed / (size_t)remaining_participants;
-    if (session.config.budget_mb > 0) {
+    if (device.physical >= 0 && device.physical < GGML_MOE_CACHE_MAX_DEVICES &&
+        session.config.budget_mb_devices[device.physical] > 0) {
+        claim = std::min(claim, session.config.budget_mb_devices[device.physical] << 20);
+    } else if (session.config.budget_mb > 0) {
         claim = std::min(claim, session.config.budget_mb << 20);
     }
     state.prepared++;
@@ -491,6 +503,46 @@ static bool moe_cache_env_i64(
 
     value = parsed;
     return true;
+}
+
+// parses GGML_CUDA_MOE_CACHE_BUDGET_MB_DEVICES="phys:MiB,phys:MiB,..."
+static bool moe_cache_env_devices(
+        const char * name, size_t (&budget_mb)[GGML_MOE_CACHE_MAX_DEVICES]) {
+    const char * text = getenv(name);
+    if (!text || !text[0]) {
+        return false;
+    }
+    bool any = false;
+    const char * cursor = text;
+    while (*cursor) {
+        char * end = nullptr;
+        errno = 0;
+        const long long phys = strtoll(cursor, &end, 10);
+        if (errno != 0 || end == cursor || *end != ':' ||
+            phys < 0 || phys >= GGML_MOE_CACHE_MAX_DEVICES) {
+            MOE_CACHE_LOG("[moe-cache] ignoring invalid %s=%s (bad device id)\n", name, text);
+            return false;
+        }
+        cursor = end + 1;
+        errno = 0;
+        const long long mib = strtoll(cursor, &end, 10);
+        if (errno != 0 || end == cursor || mib < 1 || mib > 1024 * 1024) {
+            MOE_CACHE_LOG("[moe-cache] ignoring invalid %s=%s (bad budget)\n", name, text);
+            return false;
+        }
+        budget_mb[(int)phys] = (size_t)mib;
+        any = true;
+        if (*end == ',') {
+            cursor = end + 1;
+            continue;
+        }
+        if (*end != '\0') {
+            MOE_CACHE_LOG("[moe-cache] ignoring trailing garbage in %s=%s\n", name, text);
+            return false;
+        }
+        break;
+    }
+    return any;
 }
 
 static int moe_cache_min_compute_capability(bool automatic) {
@@ -554,6 +606,7 @@ static moe_cache_config moe_cache_read_config() {
             config.automatic = false;
         }
     }
+    moe_cache_env_devices("GGML_CUDA_MOE_CACHE_BUDGET_MB_DEVICES", config.budget_mb_devices);
     if (moe_cache_env_i64("GGML_CUDA_MOE_CACHE_RESERVE_MB", 0, 1024 * 1024, value)) {
         config.reserve_mb = (size_t)value;
     }
@@ -598,6 +651,12 @@ static moe_cache_config moe_cache_read_config() {
     if (moe_cache_env_i64("GGML_CUDA_MOE_CACHE_OVERLAP_CPU_ROWS", 0, 8, value)) {
         config.overlap_cpu_rows = (int)value;
         config.overlap_cpu_rows_explicit = true;
+    }
+    if (moe_cache_env_i64("GGML_CUDA_MOE_CACHE_MLOCK", 0, 1, value)) {
+        config.mlock = value != 0;
+    }
+    if (moe_cache_env_i64("GGML_CUDA_MOE_CACHE_ELITE_PCT", 1, 100, value)) {
+        config.elite_pct = (int)value;
     }
     moe_cache_apply_mode_defaults(config);
     config.min_compute_capability = moe_cache_min_compute_capability(config.automatic);
@@ -704,6 +763,13 @@ static bool moe_cache_type_supported(ggml_type type) {
             return false;
     }
 }
+
+static void moe_cache_mlock_expert_locked(
+        const moe_cache_session & session, moe_cache_device & device,
+        const void * host_base, int32_t expert, size_t expert_size);
+static void moe_cache_munlock_expert_locked(
+        const moe_cache_session & session, moe_cache_device & device,
+        const void * host_base, int32_t expert, size_t expert_size);
 
 static void moe_cache_lru_remove(moe_cache_pool & pool, int index) {
     moe_cache_slot & slot = pool.slots[index];
@@ -905,6 +971,9 @@ static int moe_cache_query_config(
     }
 
     result->budget_bytes = config.budget_mb << 20;
+    for (int i = 0; i < GGML_MOE_CACHE_MAX_DEVICES; i++) {
+        result->budget_bytes_devices[i] = config.budget_mb_devices[i] << 20;
+    }
     result->reserve_bytes = config.reserve_mb << 20;
     result->minimum_slab_bytes = config.minimum_slab_bytes;
     result->min_expert_bytes = config.min_expert_bytes;
@@ -1117,8 +1186,12 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
                     if (error == cudaSuccess) {
                         slot.state = moe_cache_slot_state::valid;
                         moe_cache_lru_push_back(*pool, job.slot);
-                        device->demand_count.erase(job.key);
                         device->fills++;
+                        device->promotions++;
+                        // now VRAM-resident, so unpin its RAM pages
+                        moe_cache_munlock_expert_locked(
+                                *session, *device, job.key.tensor,
+                                job.key.expert, job.bytes);
                     } else {
                         moe_cache_slot_reset(*pool, job.slot, true);
                         device->fill_failures++;
@@ -1191,7 +1264,13 @@ static bool moe_cache_prepare_budget(
             session, device, free_memory, reserve_bytes);
     device.budget_limit = available;
 
-    if (session.config.budget_mb > 0) {
+    const size_t device_budget_mb = device.physical >= 0 && device.physical < GGML_MOE_CACHE_MAX_DEVICES
+        ? session.config.budget_mb_devices[device.physical] : 0;
+    if (device_budget_mb > 0) {
+        MOE_CACHE_LOG("[moe-cache] CUDA%d capacity: cap=%zu MiB (per-device) granted=%zu MiB free=%zu MiB reserve=%zu MiB\n",
+                device.physical, device_budget_mb, available >> 20,
+                free_memory >> 20, reserve_bytes >> 20);
+    } else if (session.config.budget_mb > 0) {
         MOE_CACHE_LOG("[moe-cache] CUDA%d capacity: cap=%zu MiB granted=%zu MiB free=%zu MiB reserve=%zu MiB\n",
                 device.physical, session.config.budget_mb, available >> 20,
                 free_memory >> 20, reserve_bytes >> 20);
@@ -1464,6 +1543,11 @@ static void moe_cache_log_stats(moe_cache_device & device) {
             device.pair_gate_only, device.pair_neither,
             device.fused_attempts,
             device.fused_nodes);
+    if (device.mlock_failures || device.promotions || device.elite_skips) {
+        MOE_CACHE_LOG("[moe-cache] CUDA%d mlock-fail=%lld promotions=%lld elite-skips=%lld\n",
+                device.physical, device.mlock_failures,
+                device.promotions, device.elite_skips);
+    }
 }
 
 static void moe_cache_log_configuration(moe_cache_session & session) {
@@ -1475,6 +1559,13 @@ static void moe_cache_log_configuration(moe_cache_session & session) {
     const std::string budget = session.config.budget_mb > 0
         ? std::to_string(session.config.budget_mb) + " MiB cap"
         : "free-minus-reserve";
+    std::string budget_devices;
+    for (int i = 0; i < GGML_MOE_CACHE_MAX_DEVICES; i++) {
+        if (session.config.budget_mb_devices[i] > 0) {
+            budget_devices += (budget_devices.empty() ? " dev-budget=" : ",") +
+                std::to_string(i) + ":" + std::to_string(session.config.budget_mb_devices[i]) + "MiB";
+        }
+    }
     const std::string overlap_cpu_rows = session.config.overlap_cpu_rows < 0
         ? "auto" : std::to_string(session.config.overlap_cpu_rows);
     const std::string admission = session.config.admit_after_explicit
@@ -1482,16 +1573,18 @@ static void moe_cache_log_configuration(moe_cache_session & session) {
             std::to_string(session.config.readmit_after) + "-replace"
         : "1-complete/" + std::to_string(session.config.admit_after) +
             "-partial/" + std::to_string(session.config.readmit_after) + "-replace";
-    MOE_CACHE_LOG("[moe-cache] configured: mode=%s devices=%zu budget=%s reserve=%zu MiB min-slab=%zu MiB min-expert=%zu KiB max-batch=%d admit=%s cpu-overlap=%s fills=%s\n",
+    MOE_CACHE_LOG("[moe-cache] configured: mode=%s devices=%zu budget=%s%s reserve=%zu MiB min-slab=%zu MiB min-expert=%zu KiB max-batch=%d admit=%s cpu-overlap=%s fills=%s mlock=%s elite=%zu%%\n",
             session.config.automatic ? "auto" : "on",
-            session.devices.size(), budget.c_str(),
+            session.devices.size(), budget.c_str(), budget_devices.c_str(),
             session.config.reserve_mb,
             session.config.minimum_slab_bytes >> 20,
             session.config.min_expert_bytes >> 10,
             session.config.max_batch,
             admission.c_str(),
             overlap_cpu_rows.c_str(),
-            session.config.serial_fill ? "serial" : "parallel");
+            session.config.serial_fill ? "serial" : "parallel",
+            session.config.mlock ? "on" : "off",
+            (size_t)session.config.elite_pct);
 }
 
 static void * moe_cache_session_create(
@@ -1516,9 +1609,18 @@ static void * moe_cache_session_create(
                 supplied_config->overlap_cpu_rows > 8) {
                 return nullptr;
             }
+            for (int i = 0; i < GGML_MOE_CACHE_MAX_DEVICES; i++) {
+                if (supplied_config->budget_bytes_devices[i] % MiB != 0) {
+                    return nullptr;
+                }
+            }
             config.enabled = true;
             config.automatic = supplied_config->min_devices > 1;
             config.budget_mb = supplied_config->budget_bytes / MiB;
+            for (int i = 0; i < GGML_MOE_CACHE_MAX_DEVICES; i++) {
+                config.budget_mb_devices[i] =
+                    supplied_config->budget_bytes_devices[i] / MiB;
+            }
             config.reserve_mb = supplied_config->reserve_bytes / MiB;
             config.minimum_slab_bytes = supplied_config->minimum_slab_bytes;
             config.min_expert_bytes = supplied_config->min_expert_bytes;
@@ -2159,6 +2261,74 @@ static int moe_cache_overlap_rows(const moe_cache_node & node, int n_ids) {
     return std::min(rows, n_ids - 1);
 }
 
+static size_t moe_cache_page_size() {
+    static const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    return page > 0 ? page : 4096;
+}
+
+static bool moe_cache_mlock_range(const void * base, size_t size) {
+    if (!base || size == 0) {
+        return true;
+    }
+    const size_t page = moe_cache_page_size();
+    const uintptr_t begin = (uintptr_t)base & ~((uintptr_t)page - 1);
+    const uintptr_t end = (uintptr_t)base + size;
+    const size_t length = ((end - begin + page - 1) / page) * page;
+    return mlock((const void *)begin, length) == 0;
+}
+
+static bool moe_cache_munlock_range(const void * base, size_t size) {
+    if (!base || size == 0) {
+        return true;
+    }
+    const size_t page = moe_cache_page_size();
+    const uintptr_t begin = (uintptr_t)base & ~((uintptr_t)page - 1);
+    const uintptr_t end = (uintptr_t)base + size;
+    const size_t length = ((end - begin + page - 1) / page) * page;
+    return munlock((const void *)begin, length) == 0;
+}
+
+// callers hold session->mu; tracks per-expert mlock balance so the OS can
+// reclaim the RAM pages of VRAM-resident experts
+static void moe_cache_mlock_expert_locked(
+        const moe_cache_session & session, moe_cache_device & device,
+        const void * host_base, int32_t expert, size_t expert_size) {
+    if (!session.config.mlock) {
+        return;
+    }
+    const moe_cache_key key{host_base, expert};
+    if (device.mlocked_experts.find(key) != device.mlocked_experts.end()) {
+        return;
+    }
+    const void * base = (const char *)host_base + (size_t)expert * expert_size;
+    if (!moe_cache_mlock_range(base, expert_size)) {
+        device.mlock_failures++;
+        return;
+    }
+    try {
+        device.mlocked_experts.emplace(key, expert_size);
+    } catch (...) {
+        moe_cache_munlock_range(base, expert_size);
+        device.mlock_failures++;
+    }
+}
+
+static void moe_cache_munlock_expert_locked(
+        const moe_cache_session & session, moe_cache_device & device,
+        const void * host_base, int32_t expert, size_t expert_size) {
+    if (!session.config.mlock) {
+        return;
+    }
+    const moe_cache_key key{host_base, expert};
+    auto found = device.mlocked_experts.find(key);
+    if (found == device.mlocked_experts.end()) {
+        return;
+    }
+    const void * base = (const char *)host_base + (size_t)expert * expert_size;
+    moe_cache_munlock_range(base, expert_size);
+    device.mlocked_experts.erase(found);
+}
+
 static int moe_cache_lookup_or_queue_locked(
         moe_cache_session & session, moe_cache_device & device,
         moe_cache_pool & pool, int pool_index, const void * host_base,
@@ -2167,8 +2337,19 @@ static int moe_cache_lookup_or_queue_locked(
     const moe_cache_key key{host_base, expert};
     auto found = pool.map.find(key);
     if (found != pool.map.end()) {
-        return pool.slots[found->second].state == moe_cache_slot_state::valid
-            ? found->second : -1;
+        if (pool.slots[found->second].state != moe_cache_slot_state::valid) {
+            return -1;
+        }
+        // count hits too so residents keep a live usage counter for eviction
+        moe_cache_demand * demand = nullptr;
+        try {
+            demand = &device.demand_count[key];
+        } catch (...) {
+        }
+        if (demand && demand->count < std::numeric_limits<uint16_t>::max()) {
+            demand->count++;
+        }
+        return found->second;
     }
 
     moe_cache_demand * demand = nullptr;
@@ -2204,17 +2385,55 @@ static int moe_cache_lookup_or_queue_locked(
         slot_index = pool.free_slots.back();
         pool.free_slots.pop_back();
     } else {
-        int candidate = pool.lru_head;
-        while (candidate >= 0 && pool.slots[candidate].readers > 0) {
-            candidate = pool.slots[candidate].next;
+        std::vector<int> candidates;
+        candidates.reserve(pool.n_slots);
+        for (int candidate = pool.lru_head; candidate >= 0;
+             candidate = pool.slots[candidate].next) {
+            if (pool.slots[candidate].readers == 0) {
+                candidates.push_back(candidate);
+            }
         }
-        if (candidate < 0) {
+        if (candidates.empty()) {
             device.insert_skips++;
             return -1;
         }
-        slot_index = candidate;
-        moe_cache_slot_reset(pool, slot_index, false);
+        // promote only experts in the top elite_pct% by miss frequency
+        if (session.config.elite_pct < 100) {
+            std::vector<uint16_t> counts;
+            counts.reserve(candidates.size());
+            for (int candidate : candidates) {
+                auto found = device.demand_count.find(pool.slots[candidate].key);
+                counts.push_back(found != device.demand_count.end()
+                        ? found->second.count : 0);
+            }
+            std::sort(counts.begin(), counts.end());
+            const size_t elite_index =
+                (counts.size() * (size_t)(100 - session.config.elite_pct)) / 100;
+            const uint16_t threshold = counts[elite_index];
+            if (demand->count < threshold) {
+                device.elite_skips++;
+                return -1;
+            }
+        }
+        // evict the least-frequently-used expert (ties broken by LRU order)
+        int victim = candidates.front();
+        uint16_t victim_count = std::numeric_limits<uint16_t>::max();
+        for (int candidate : candidates) {
+            auto found = device.demand_count.find(pool.slots[candidate].key);
+            const uint16_t count = found != device.demand_count.end()
+                ? found->second.count : 0;
+            if (count < victim_count) {
+                victim = candidate;
+                victim_count = count;
+            }
+        }
+        const moe_cache_key victim_key = pool.slots[victim].key;
+        moe_cache_slot_reset(pool, victim, false);
         device.evictions++;
+        // the victim is RAM-resident again, so pin its pages
+        moe_cache_mlock_expert_locked(
+                session, device, victim_key.tensor, victim_key.expert, expert_size);
+        slot_index = victim;
     }
 
     moe_cache_slot & slot = pool.slots[slot_index];
@@ -2282,6 +2501,9 @@ static int moe_cache_plan(
                 inserts_left, wake_worker);
         if (slot_index < 0) {
             device.misses++;
+            // computed on CPU, so pin the expert's RAM pages
+            moe_cache_mlock_expert_locked(
+                    session, device, node->host_base, expert, node->expert_size);
             continue;
         }
 
@@ -2917,6 +3139,8 @@ static void * moe_cache_fused_begin(
                     selected->hits++;
                 } else {
                     selected->misses++;
+                    moe_cache_mlock_expert_locked(
+                            *session, *selected, up->data, expert, up->expert_size);
                 }
 
                 const int gate_slot = moe_cache_lookup_or_queue_locked(
@@ -2931,6 +3155,8 @@ static void * moe_cache_fused_begin(
                     selected->hits++;
                 } else {
                     selected->misses++;
+                    moe_cache_mlock_expert_locked(
+                            *session, *selected, gate->data, expert, gate->expert_size);
                 }
 
                 if (up_slot >= 0) {
@@ -3045,6 +3271,18 @@ static void moe_cache_invalidate_session(
             if (moe_cache_ranges_overlap(
                     source, it->second.expert_size, base, size)) {
                 it = device.demand_count.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = device.mlocked_experts.begin();
+             it != device.mlocked_experts.end();) {
+            const void * source = it->first.expert >= 0
+                ? (const char *)it->first.tensor +
+                    (size_t)it->first.expert * it->second
+                : nullptr;
+            if (moe_cache_ranges_overlap(source, it->second, base, size)) {
+                it = device.mlocked_experts.erase(it);
             } else {
                 ++it;
             }

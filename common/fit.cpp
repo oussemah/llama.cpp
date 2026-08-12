@@ -47,7 +47,8 @@ common_moe_cache_fit_result common_moe_cache_plan_fit(
         size_t reserve_bytes,
         size_t budget_bytes,
         int min_devices,
-        size_t minimum_slab_bytes) {
+        size_t minimum_slab_bytes,
+        const size_t * budget_bytes_devices) {
     common_moe_cache_fit_result result;
 
     for (const common_moe_cache_fit_device_input & input : device_inputs) {
@@ -91,8 +92,14 @@ common_moe_cache_fit_result common_moe_cache_plan_fit(
             continue;
         }
         device.cache_bytes = (size_t)projected_free - reserve_bytes;
-        if (budget_bytes > 0) {
-            device.cache_bytes = std::min(device.cache_bytes, budget_bytes);
+        size_t device_budget_bytes = budget_bytes;
+        if (budget_bytes_devices && device.physical_device >= 0 &&
+            device.physical_device < GGML_MOE_CACHE_MAX_DEVICES &&
+            budget_bytes_devices[device.physical_device] > 0) {
+            device_budget_bytes = budget_bytes_devices[device.physical_device];
+        }
+        if (device_budget_bytes > 0) {
+            device.cache_bytes = std::min(device.cache_bytes, device_budget_bytes);
         }
     }
 
@@ -250,7 +257,8 @@ static common_moe_cache_fit_result common_moe_cache_evaluate_fit(
 
     return common_moe_cache_plan_fit(
             device_inputs, shape_inputs, config.reserve_bytes, config.budget_bytes,
-            config.min_devices, config.minimum_slab_bytes);
+            config.min_devices, config.minimum_slab_bytes,
+            config.budget_bytes_devices);
 }
 
 struct common_fit_logger_guard {
