@@ -131,6 +131,12 @@ struct moe_cache_job {
     size_t bytes = 0;
 };
 
+struct moe_cache_pin_job {
+    int pool = -1;
+    moe_cache_key key;
+    size_t bytes = 0;
+};
+
 struct moe_cache_demand {
     uint16_t count = 0;
     size_t expert_size = 0;
@@ -163,6 +169,7 @@ struct moe_cache_config {
     bool overlap_cpu_rows_explicit = false;
     bool mlock = true;
     int elite_pct = 20;
+    int demand_decay = 4096;
     std::string fail_stage;
 };
 
@@ -186,6 +193,7 @@ struct moe_cache_device {
     std::vector<moe_cache_shape> shapes;
     std::unordered_map<const void *, moe_cache_seen_tensor> seen_tensors;
     std::unordered_map<moe_cache_key, moe_cache_demand, moe_cache_key_hash> demand_count;
+    uint32_t lookups_since_decay = 0;
     std::unordered_map<moe_cache_key, size_t, moe_cache_key_hash> mlocked_experts;
     size_t visits_since_new_tensor = 0;
     bool budget_ready = false;
@@ -198,6 +206,7 @@ struct moe_cache_device {
     moe_cache_scratch scratch_reserve;
 
     std::deque<moe_cache_job> queue;
+    std::deque<moe_cache_pin_job> pin_queue;
     size_t queued_bytes = 0;
     bool worker_started = false;
     bool inflight = false;
@@ -658,6 +667,9 @@ static moe_cache_config moe_cache_read_config() {
     if (moe_cache_env_i64("GGML_CUDA_MOE_CACHE_ELITE_PCT", 1, 100, value)) {
         config.elite_pct = (int)value;
     }
+    if (moe_cache_env_i64("GGML_CUDA_MOE_CACHE_DEMAND_DECAY", 1, 1000000, value)) {
+        config.demand_decay = (int)value;
+    }
     moe_cache_apply_mode_defaults(config);
     config.min_compute_capability = moe_cache_min_compute_capability(config.automatic);
     if (const char * fail = getenv("GGML_CUDA_MOE_CACHE_FAIL")) {
@@ -764,12 +776,12 @@ static bool moe_cache_type_supported(ggml_type type) {
     }
 }
 
-static void moe_cache_mlock_expert_locked(
-        const moe_cache_session & session, moe_cache_device & device,
-        const void * host_base, int32_t expert, size_t expert_size);
 static void moe_cache_munlock_expert_locked(
         const moe_cache_session & session, moe_cache_device & device,
         const void * host_base, int32_t expert, size_t expert_size);
+
+static bool moe_cache_mlock_range(const void * base, size_t size);
+static bool moe_cache_munlock_range(const void * base, size_t size);
 
 static void moe_cache_lru_remove(moe_cache_pool & pool, int index) {
     moe_cache_slot & slot = pool.slots[index];
@@ -1084,16 +1096,62 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
     cudaStream_t stream = nullptr;
 
     for (;;) {
+        // re-pin evicted experts outside the session mutex: the page-in may
+        // read from disk, which must not stall decode
+        for (;;) {
+            moe_cache_pin_job pin;
+            bool skip = false;
+            {
+                std::lock_guard<std::mutex> lock(session->mu);
+                if (device->pin_queue.empty()) {
+                    break;
+                }
+                pin = device->pin_queue.front();
+                device->pin_queue.pop_front();
+                // re-promoted before the pin ran; leave its pages droppable
+                if (pin.pool >= 0 && pin.pool < (int)device->pools.size()) {
+                    moe_cache_pool * pool = device->pools[pin.pool].get();
+                    skip = pool->map.find(pin.key) != pool->map.end();
+                }
+                // already pinned by an earlier job; no redundant syscall
+                if (!skip && device->mlocked_experts.find(pin.key) !=
+                        device->mlocked_experts.end()) {
+                    skip = true;
+                }
+            }
+            if (skip) {
+                continue;
+            }
+            const void * base = (const char *)pin.key.tensor +
+                (size_t)pin.key.expert * pin.bytes;
+            if (!moe_cache_mlock_range(base, pin.bytes)) {
+                std::lock_guard<std::mutex> lock(session->mu);
+                device->mlock_failures++;
+                continue;
+            }
+            std::lock_guard<std::mutex> lock(session->mu);
+            try {
+                device->mlocked_experts.emplace(pin.key, pin.bytes);
+            } catch (...) {
+                moe_cache_munlock_range(base, pin.bytes);
+                device->mlock_failures++;
+            }
+        }
+
         moe_cache_job job;
         {
             std::unique_lock<std::mutex> lock(session->mu);
             session->cv.wait(lock, [&] {
                 return session->stopping || device->dead.load() ||
-                    !device->queue.empty();
+                    !device->queue.empty() || !device->pin_queue.empty();
             });
             if ((session->stopping || device->dead.load()) &&
-                device->queue.empty()) {
+                device->queue.empty() && device->pin_queue.empty()) {
                 break;
+            }
+            if (device->queue.empty()) {
+                // woke for a pin job only; loop back to drain pins
+                continue;
             }
 
             job = device->queue.front();
@@ -2290,29 +2348,6 @@ static bool moe_cache_munlock_range(const void * base, size_t size) {
 
 // callers hold session->mu; tracks per-expert mlock balance so the OS can
 // reclaim the RAM pages of VRAM-resident experts
-static void moe_cache_mlock_expert_locked(
-        const moe_cache_session & session, moe_cache_device & device,
-        const void * host_base, int32_t expert, size_t expert_size) {
-    if (!session.config.mlock) {
-        return;
-    }
-    const moe_cache_key key{host_base, expert};
-    if (device.mlocked_experts.find(key) != device.mlocked_experts.end()) {
-        return;
-    }
-    const void * base = (const char *)host_base + (size_t)expert * expert_size;
-    if (!moe_cache_mlock_range(base, expert_size)) {
-        device.mlock_failures++;
-        return;
-    }
-    try {
-        device.mlocked_experts.emplace(key, expert_size);
-    } catch (...) {
-        moe_cache_munlock_range(base, expert_size);
-        device.mlock_failures++;
-    }
-}
-
 static void moe_cache_munlock_expert_locked(
         const moe_cache_session & session, moe_cache_device & device,
         const void * host_base, int32_t expert, size_t expert_size) {
@@ -2329,12 +2364,24 @@ static void moe_cache_munlock_expert_locked(
     device.mlocked_experts.erase(found);
 }
 
+// halve all demand counts periodically so the elite admission threshold
+// tracks recent demand; session totals would lock out late-appearing experts
+static void moe_cache_demand_decay_locked(moe_cache_device & device) {
+    for (auto & pair : device.demand_count) {
+        pair.second.count = (pair.second.count + 1) >> 1;
+    }
+}
+
 static int moe_cache_lookup_or_queue_locked(
         moe_cache_session & session, moe_cache_device & device,
         moe_cache_pool & pool, int pool_index, const void * host_base,
         int32_t expert, size_t expert_size, int & inserts_left,
         bool & wake_worker) {
     const moe_cache_key key{host_base, expert};
+    if (++device.lookups_since_decay >= (uint32_t)session.config.demand_decay) {
+        device.lookups_since_decay = 0;
+        moe_cache_demand_decay_locked(device);
+    }
     auto found = pool.map.find(key);
     if (found != pool.map.end()) {
         if (pool.slots[found->second].state != moe_cache_slot_state::valid) {
@@ -2430,9 +2477,13 @@ static int moe_cache_lookup_or_queue_locked(
         const moe_cache_key victim_key = pool.slots[victim].key;
         moe_cache_slot_reset(pool, victim, false);
         device.evictions++;
-        // the victim is RAM-resident again, so pin its pages
-        moe_cache_mlock_expert_locked(
-                session, device, victim_key.tensor, victim_key.expert, expert_size);
+        // re-pin the victim's RAM pages on the worker thread so a disk
+        // page-in does not stall decode under the session mutex
+        if (session.config.mlock &&
+                device.mlocked_experts.find(victim_key) == device.mlocked_experts.end()) {
+            device.pin_queue.push_back({pool_index, victim_key, expert_size});
+            wake_worker = true;
+        }
         slot_index = victim;
     }
 
@@ -2501,9 +2552,15 @@ static int moe_cache_plan(
                 inserts_left, wake_worker);
         if (slot_index < 0) {
             device.misses++;
-            // computed on CPU, so pin the expert's RAM pages
-            moe_cache_mlock_expert_locked(
-                    session, device, node->host_base, expert, node->expert_size);
+            // computed on CPU; pin its RAM pages on the worker so the
+            // page-in does not stall decode under the session mutex
+            const moe_cache_key miss_key{node->host_base, expert};
+            if (session.config.mlock &&
+                    device.mlocked_experts.find(miss_key) == device.mlocked_experts.end()) {
+                device.pin_queue.push_back(
+                        {node->pool_index, miss_key, node->expert_size});
+                wake_worker = true;
+            }
             continue;
         }
 
@@ -3139,8 +3196,14 @@ static void * moe_cache_fused_begin(
                     selected->hits++;
                 } else {
                     selected->misses++;
-                    moe_cache_mlock_expert_locked(
-                            *session, *selected, up->data, expert, up->expert_size);
+                    const moe_cache_key miss_key{up->data, expert};
+                    if (session->config.mlock &&
+                            selected->mlocked_experts.find(miss_key) ==
+                            selected->mlocked_experts.end()) {
+                        selected->pin_queue.push_back(
+                                {pool_index, miss_key, up->expert_size});
+                        wake_worker = true;
+                    }
                 }
 
                 const int gate_slot = moe_cache_lookup_or_queue_locked(
@@ -3155,8 +3218,14 @@ static void * moe_cache_fused_begin(
                     selected->hits++;
                 } else {
                     selected->misses++;
-                    moe_cache_mlock_expert_locked(
-                            *session, *selected, gate->data, expert, gate->expert_size);
+                    const moe_cache_key miss_key{gate->data, expert};
+                    if (session->config.mlock &&
+                            selected->mlocked_experts.find(miss_key) ==
+                            selected->mlocked_experts.end()) {
+                        selected->pin_queue.push_back(
+                                {pool_index, miss_key, gate->expert_size});
+                        wake_worker = true;
+                    }
                 }
 
                 if (up_slot >= 0) {
