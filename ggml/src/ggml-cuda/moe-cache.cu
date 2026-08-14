@@ -51,10 +51,16 @@ static constexpr int    moe_cache_cc_forced_min               = 700;
 static constexpr int    moe_cache_cc_ampere                   = 800;
 static constexpr size_t moe_cache_expert_bytes_ampere_min     = 512u << 10;
 static constexpr size_t moe_cache_expert_bytes_pre_ampere_min = 1u << 20;
-static constexpr int    moe_cache_batch_max                   = 8;
+static constexpr int    moe_cache_batch_default               = 8;
+static constexpr int    moe_cache_batch_limit                 = 8192;
 static constexpr int    moe_cache_pool_slots_min              = 64;
 static constexpr size_t moe_cache_slab_bytes_auto_min         = 1ull << 30;
-static constexpr int    moe_cache_node_rows_max               = 64;
+// per-node activation row cap for the non-fused MUL_MAT_ID cache path;
+// a 2048-token prompt batch with top-k 6 needs 12288 rows
+static constexpr int    moe_cache_node_rows_max               = 65536;
+// the fused gate+up path carries a uint64 hit mask and stays on the
+// decode / speculative batch sizes it was designed for
+static constexpr int    moe_cache_fused_rows_max              = 64;
 static constexpr size_t moe_cache_overlap_bytes_per_token     = 8u << 20;
 
 enum class moe_cache_slot_state : uint8_t {
@@ -151,7 +157,7 @@ struct moe_cache_config {
     size_t minimum_slab_bytes = moe_cache_slab_bytes_auto_min;
     size_t min_expert_bytes = moe_cache_expert_bytes_pre_ampere_min;
     bool min_expert_explicit = false;
-    int max_batch = moe_cache_batch_max;
+    int max_batch = moe_cache_batch_default;
     bool max_batch_explicit = false;
     int inserts_per_plan = 8;
     int admit_after = 2;
@@ -299,8 +305,9 @@ struct moe_cache_node {
     int64_t n_tokens = 0;
     int wtype = -1;
     std::unique_lock<std::mutex> dispatch_lock;
-    moe_cache_pin pins[2 * moe_cache_node_rows_max];
-    int n_pins = 0;
+    // one entry per planned cache hit (2 for fused gate+up rows); grows with
+    // the node so prompt batches with thousands of rows fit
+    std::vector<moe_cache_pin> pins;
     bool planned = false;
     bool dispatched = false;
 };
@@ -578,7 +585,7 @@ static void moe_cache_apply_mode_defaults(moe_cache_config & config) {
             : moe_cache_expert_bytes_pre_ampere_min;
     }
     if (!config.max_batch_explicit) {
-        config.max_batch = moe_cache_batch_max;
+        config.max_batch = moe_cache_batch_default;
     }
     if (!config.overlap_cpu_rows_explicit) {
         config.overlap_cpu_rows = -1;
@@ -624,7 +631,7 @@ static moe_cache_config moe_cache_read_config() {
         config.min_expert_explicit = true;
     }
     if (moe_cache_env_i64(
-            "GGML_CUDA_MOE_CACHE_MAX_BATCH", 1, moe_cache_batch_max, value)) {
+            "GGML_CUDA_MOE_CACHE_MAX_BATCH", 1, moe_cache_batch_limit, value)) {
         config.max_batch = (int)value;
         config.max_batch_explicit = true;
     }
@@ -907,10 +914,20 @@ static size_t moe_cache_growth_capacity(size_t capacity, size_t required) {
 }
 
 static bool moe_cache_scratch_requirements(
-        int64_t n_in, int64_t n_out, moe_cache_scratch & result) {
-    constexpr size_t max_rows = moe_cache_node_rows_max;
+        int64_t n_in, int64_t n_out, int64_t n_rows,
+        moe_cache_scratch & result) {
+    // scratch is sized to the actual node size: a prompt node has up to
+    // n_expert_used * n_tokens rows, while decode nodes stay near 1-8 rows.
+    // the floor keeps the decode (fused-path) reserve so the budget does not
+    // shift when only small nodes are routed; n_rows <= 0 asks for that floor
+    const size_t max_rows = n_rows > 0
+        ? (size_t)std::max<int64_t>(std::min<int64_t>(n_rows, moe_cache_node_rows_max),
+                moe_cache_fused_rows_max)
+        : moe_cache_fused_rows_max;
     if (n_in <= 0 || n_out <= 0 ||
-        n_in > INT64_MAX - (MATRIX_ROW_PADDING - 1)) {
+        n_in > INT64_MAX - (MATRIX_ROW_PADDING - 1) ||
+        max_rows > (size_t)INT64_MAX / (uint64_t)n_in ||
+        max_rows > (size_t)INT64_MAX / (uint64_t)n_out) {
         return false;
     }
     const int64_t padded_n_in =
@@ -1053,7 +1070,9 @@ static int moe_cache_query_shape(
     }
 
     moe_cache_scratch scratch;
-    if (!moe_cache_scratch_requirements(n_in, n_out, scratch)) {
+    // the fit only estimates a minimum feasible inventory; the runtime
+    // reserve is sized by the actual node rows in moe_cache_begin
+    if (!moe_cache_scratch_requirements(n_in, n_out, 0, scratch)) {
         return 0;
     }
     const size_t scratch_bytes = moe_cache_scratch_total(scratch);
@@ -1659,7 +1678,7 @@ static void * moe_cache_session_create(
                 supplied_config->min_expert_explicit < 0 ||
                 supplied_config->min_expert_explicit > 1 ||
                 supplied_config->max_batch < 1 ||
-                supplied_config->max_batch > moe_cache_batch_max ||
+                supplied_config->max_batch > moe_cache_batch_limit ||
                 supplied_config->min_devices < 1 ||
                 supplied_config->min_compute_capability < 0 ||
                 supplied_config->min_compute_capability > 999 ||
@@ -2027,7 +2046,7 @@ static void * moe_cache_begin(
     const size_t tensor_size = (size_t)n_expert * expert_size;
     moe_cache_scratch scratch_requirements;
     if (!moe_cache_scratch_requirements(
-            n_in, n_out, scratch_requirements)) {
+            n_in, n_out, n_rows, scratch_requirements)) {
         return nullptr;
     }
     int layer = -1;
@@ -2300,6 +2319,7 @@ static void * moe_cache_begin(
     node->n_expert = n_expert;
     node->n_tokens = n_tokens;
     node->wtype = wtype;
+    node->pins.reserve((size_t)n_rows);
     node->dispatch_lock = std::move(dispatch_lock);
     return node.release();
 }
@@ -2577,7 +2597,7 @@ static int moe_cache_plan(
         slot.readers++;
         moe_cache_lru_remove(pool, slot_index);
         moe_cache_lru_push_back(pool, slot_index);
-        node->pins[node->n_pins++] = {&pool, slot_index};
+        node->pins.push_back({&pool, slot_index});
         slot_indices[index] = slot_index;
         device.hits++;
         hits++;
@@ -2585,10 +2605,10 @@ static int moe_cache_plan(
     if (hits == n_ids) {
         int rows = moe_cache_overlap_rows(*node, n_ids);
         for (int index = n_ids - 1; index >= 0 && rows > 0; index--) {
-            if (slot_indices[index] < 0 || node->n_pins <= 0) {
+            if (slot_indices[index] < 0 || node->pins.empty()) {
                 continue;
             }
-            const moe_cache_pin & pin = node->pins[node->n_pins - 1];
+            const moe_cache_pin & pin = node->pins.back();
             if (pin.slot != slot_indices[index]) {
                 continue;
             }
@@ -2596,7 +2616,7 @@ static int moe_cache_plan(
             if (slot.readers > 0) {
                 slot.readers--;
             }
-            node->n_pins--;
+            node->pins.pop_back();
             slot_indices[index] = -1;
             hits--;
             rows--;
@@ -2621,7 +2641,7 @@ static int moe_cache_dispatch_internal(
     const bool fused = gate_pool != nullptr;
     if (!node || !node->planned || node->dispatched || n_hits <= 0 ||
         n_hits > moe_cache_node_rows_max ||
-        n_hits * (fused ? 2 : 1) != node->n_pins ||
+        n_hits * (fused ? 2 : 1) != (int)node->pins.size() ||
         !slot_indices || !act_rows ||
         (fused && (!gate_slot_indices ||
                    gate_pool->wtype != wtype ||
@@ -2656,8 +2676,10 @@ static int moe_cache_dispatch_internal(
         }
     }
 
-    const float * unique_act_rows[moe_cache_node_rows_max];
-    int32_t activation_indices[moe_cache_node_rows_max];
+    std::vector<const float *> unique_act_rows;
+    std::vector<int32_t> activation_indices;
+    unique_act_rows.reserve(n_hits);
+    activation_indices.resize(n_hits);
     int activation_rows = 0;
     bool modulo_activation = true;
     for (int index = 0; index < n_hits; index++) {
@@ -2673,7 +2695,8 @@ static int moe_cache_dispatch_internal(
             activation++;
         }
         if (activation == activation_rows) {
-            unique_act_rows[activation_rows++] = act_rows[index];
+            unique_act_rows.push_back(act_rows[index]);
+            activation_rows++;
         }
         activation_indices[index] = activation;
         modulo_activation &= activation == index % activation_rows;
@@ -2838,7 +2861,7 @@ static int moe_cache_collect(
     const int pins_per_hit = node && node->host_base2 ? 2 : 1;
     if (!node || !node->dispatched || n_hits <= 0 ||
         n_hits > moe_cache_node_rows_max ||
-        n_hits * pins_per_hit != node->n_pins ||
+        n_hits * pins_per_hit != (int)node->pins.size() ||
         !dst_rows || n_out != node->n_out) {
         return 0;
     }
@@ -2910,7 +2933,7 @@ static void moe_cache_end(void * opaque) {
     const bool trim = node->device->dead.load();
     {
         std::lock_guard<std::mutex> lock(session.mu);
-        for (int index = 0; index < node->n_pins; index++) {
+        for (size_t index = 0; index < node->pins.size(); index++) {
             const moe_cache_pin & pin = node->pins[index];
             if (pin.pool && pin.slot >= 0 && pin.slot < pin.pool->n_slots) {
                 moe_cache_slot & slot = pin.pool->slots[pin.slot];
@@ -2958,7 +2981,7 @@ static void * moe_cache_fused_begin(
         std::isnan(up_min) || std::isnan(up_max) ||
         std::isnan(gate_min) || std::isnan(gate_max) ||
         up_min > up_max || gate_min > gate_max ||
-        n_ids < 1 || n_ids > moe_cache_node_rows_max ||
+        n_ids < 1 || n_ids > moe_cache_fused_rows_max ||
         n_tokens < 1 || n_tokens > n_ids || n_ids % n_tokens != 0 ||
         up->expert_size != gate->expert_size ||
         up->n_in != gate->n_in || up->n_out != gate->n_out ||
@@ -3118,14 +3141,15 @@ static void * moe_cache_fused_begin(
     node->n_expert = up->n_expert;
     node->n_tokens = n_tokens;
     node->wtype = up->type;
+    node->pins.reserve(2 * (size_t)moe_cache_fused_rows_max);
     node->dispatch_lock = std::move(dispatch_lock);
     node->planned = true;
 
-    int32_t up_slots[moe_cache_node_rows_max];
-    int32_t gate_slots[moe_cache_node_rows_max];
-    int32_t resident_up[moe_cache_node_rows_max];
-    int32_t resident_gate[moe_cache_node_rows_max];
-    const float * hit_acts[moe_cache_node_rows_max];
+    int32_t up_slots[moe_cache_fused_rows_max];
+    int32_t gate_slots[moe_cache_fused_rows_max];
+    int32_t resident_up[moe_cache_fused_rows_max];
+    int32_t resident_gate[moe_cache_fused_rows_max];
+    const float * hit_acts[moe_cache_fused_rows_max];
     uint64_t mask = 0;
     int hits = 0;
     int inserts_left = session->config.inserts_per_plan;
@@ -3173,8 +3197,8 @@ static void * moe_cache_fused_begin(
                 moe_cache_lru_push_back(*pool, resident_up[index]);
                 moe_cache_lru_remove(*pool, resident_gate[index]);
                 moe_cache_lru_push_back(*pool, resident_gate[index]);
-                node->pins[node->n_pins++] = {pool, resident_up[index]};
-                node->pins[node->n_pins++] = {pool, resident_gate[index]};
+                node->pins.push_back({pool, resident_up[index]});
+                node->pins.push_back({pool, resident_gate[index]});
                 up_slots[hits] = resident_up[index];
                 gate_slots[hits] = resident_gate[index];
                 hit_acts[hits] = act_rows[index];

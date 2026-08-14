@@ -1456,7 +1456,12 @@ UseGgmlGemm2:;
 // ggml_compute_forward_mul_mat_id
 
 #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id)*ids->ne[0]*ids->ne[1] + (i1)]
+// fused gate+up cache path: a uint64 hit mask caps it at 64 rows, and the
+// path only serves decode / speculative batch sizes
 #define MOE_CACHE_MAX_TOPK 64
+// non-fused MUL_MAT_ID cache path: sized for prompt ubatches, where a
+// 2048-token batch with top-k 6 produces 12288 expert rows
+#define MOE_CACHE_MAX_ROWS 65536
 
 struct mmid_row_mapping {
     int32_t i1;
@@ -1579,17 +1584,63 @@ static void ggml_compute_forward_mul_mat_id_impl(
     const int64_t moe_cache_n_rows = ids->ne[0] > 0 && ids->ne[1] > 0 &&
         ids->ne[0] <= INT64_MAX / ids->ne[1]
         ? ids->ne[0] * ids->ne[1] : INT64_MAX;
-    const bool moe_cache_rows_fit =
-        moe_cache_n_rows <= MOE_CACHE_MAX_TOPK;
+    bool moe_cache_rows_fit =
+        moe_cache_n_rows <= MOE_CACHE_MAX_ROWS;
     void *        moe_cache_node = NULL;
     int           moe_cache_n_hits = 0;
-    int32_t       moe_cache_slot_idx[MOE_CACHE_MAX_TOPK];
-    int32_t       moe_cache_compact[MOE_CACHE_MAX_TOPK];
-    int32_t       moe_cache_experts[MOE_CACHE_MAX_TOPK];
-    int32_t       moe_cache_ids[MOE_CACHE_MAX_TOPK];
-    int32_t       moe_cache_tokens[MOE_CACHE_MAX_TOPK];
-    const float * moe_cache_acts[MOE_CACHE_MAX_TOPK];
-    float *       moe_cache_rows[MOE_CACHE_MAX_TOPK];
+    // prompt nodes need up to n_expert_used * n_tokens entries, so the
+    // fixed fused-path arrays are replaced by buffers sized to the node
+    int32_t     * moe_cache_slot_idx = NULL;
+    int32_t     * moe_cache_compact = NULL;
+    int32_t     * moe_cache_experts = NULL;
+    int32_t     * moe_cache_ids = NULL;
+    int32_t     * moe_cache_tokens = NULL;
+    const float ** moe_cache_acts = NULL;
+    float       ** moe_cache_rows = NULL;
+    // the fused sub-calls reuse the stack arrays; prompt nodes heap-allocate
+    int32_t       moe_cache_stack_slot_idx[MOE_CACHE_MAX_TOPK];
+    int32_t       moe_cache_stack_compact[MOE_CACHE_MAX_TOPK];
+    int32_t       moe_cache_stack_experts[MOE_CACHE_MAX_TOPK];
+    int32_t       moe_cache_stack_ids[MOE_CACHE_MAX_TOPK];
+    int32_t       moe_cache_stack_tokens[MOE_CACHE_MAX_TOPK];
+    const float * moe_cache_stack_acts[MOE_CACHE_MAX_TOPK];
+    float       * moe_cache_stack_rows[MOE_CACHE_MAX_TOPK];
+
+    // thread 0 only: point at the stack buffers for decode nodes, and heap
+    // allocate a prompt-sized set otherwise
+    if (ith == 0 && moe_cache_rows_fit) {
+        moe_cache_slot_idx  = moe_cache_stack_slot_idx;
+        moe_cache_compact   = moe_cache_stack_compact;
+        moe_cache_experts   = moe_cache_stack_experts;
+        moe_cache_ids       = moe_cache_stack_ids;
+        moe_cache_tokens    = moe_cache_stack_tokens;
+        moe_cache_acts      = moe_cache_stack_acts;
+        moe_cache_rows      = moe_cache_stack_rows;
+        if (moe_cache_n_rows > MOE_CACHE_MAX_TOPK) {
+            const size_t n = (size_t) moe_cache_n_rows;
+            moe_cache_slot_idx = (int32_t *) calloc(n, sizeof(int32_t));
+            moe_cache_compact  = (int32_t *) malloc(n * sizeof(int32_t));
+            moe_cache_experts  = (int32_t *) malloc(n * sizeof(int32_t));
+            moe_cache_ids      = (int32_t *) malloc(n * sizeof(int32_t));
+            moe_cache_tokens   = (int32_t *) malloc(n * sizeof(int32_t));
+            moe_cache_acts     = (const float **) malloc(n * sizeof(const float *));
+            moe_cache_rows     = (float **) malloc(n * sizeof(float *));
+            if (!moe_cache_slot_idx || !moe_cache_compact || !moe_cache_experts ||
+                !moe_cache_ids || !moe_cache_tokens || !moe_cache_acts ||
+                !moe_cache_rows) {
+                free(moe_cache_slot_idx);  free(moe_cache_compact);
+                free(moe_cache_experts);   free(moe_cache_ids);
+                free(moe_cache_tokens);    free(moe_cache_acts);
+                free(moe_cache_rows);
+                moe_cache_slot_idx = NULL; moe_cache_compact = NULL;
+                moe_cache_experts = NULL;  moe_cache_ids = NULL;
+                moe_cache_tokens = NULL;   moe_cache_acts = NULL;
+                moe_cache_rows = NULL;
+                // fall through to the normal CPU path for this node
+                moe_cache_rows_fit = false;
+            }
+        }
+    }
 
     void * wdata_cur = params->wdata;
 
@@ -1662,13 +1713,24 @@ static void ggml_compute_forward_mul_mat_id_impl(
                 ggml_moe_cache.end(moe_cache_node);
                 moe_cache_node = NULL;
             } else if (moe_cache_node) {
-                int32_t expert_ids[MOE_CACHE_MAX_TOPK];
-                for (int64_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
-                    for (int id = 0; id < n_ids; ++id) {
-                        expert_ids[iid1*n_ids + id] = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
+                const size_t n_expert_ids = (size_t) ids->ne[0] * ids->ne[1];
+                int32_t expert_ids_stack[MOE_CACHE_MAX_TOPK];
+                int32_t * expert_ids_heap = n_expert_ids > MOE_CACHE_MAX_TOPK
+                    ? (int32_t *) malloc(n_expert_ids * sizeof(int32_t)) : NULL;
+                if (n_expert_ids > MOE_CACHE_MAX_TOPK && !expert_ids_heap) {
+                    ggml_moe_cache.end(moe_cache_node);
+                    moe_cache_node = NULL;
+                } else {
+                    int32_t * expert_ids = n_expert_ids > MOE_CACHE_MAX_TOPK
+                        ? expert_ids_heap : expert_ids_stack;
+                    for (int64_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
+                        for (int id = 0; id < n_ids; ++id) {
+                            expert_ids[iid1*n_ids + id] = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
+                        }
                     }
+                    ggml_moe_cache.plan(moe_cache_node, expert_ids, n_ids * ids->ne[1], moe_cache_slot_idx);
                 }
-                ggml_moe_cache.plan(moe_cache_node, expert_ids, n_ids * ids->ne[1], moe_cache_slot_idx);
+                free(expert_ids_heap);
             }
         }
 
@@ -1811,6 +1873,16 @@ static void ggml_compute_forward_mul_mat_id_impl(
             }
         }
         ggml_moe_cache.end(moe_cache_node);
+    }
+
+    if (ith == 0 && moe_cache_n_rows > MOE_CACHE_MAX_TOPK) {
+        free(moe_cache_slot_idx);
+        free(moe_cache_compact);
+        free(moe_cache_experts);
+        free(moe_cache_ids);
+        free(moe_cache_tokens);
+        free(moe_cache_acts);
+        free(moe_cache_rows);
     }
 }
 

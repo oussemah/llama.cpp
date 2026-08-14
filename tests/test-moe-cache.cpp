@@ -1877,7 +1877,7 @@ static bool run_policy_diagnostics(
     void * excess_rows = ggml_moe_cache.begin(
             weights->name, weights->data, expert_size,
             weights->ne[0], weights->ne[1], weights->type,
-            weights->ne[2], 1, 65);
+            weights->ne[2], 1, 65537);
     if (excess_rows) {
         ggml_moe_cache.end(excess_rows);
     }
@@ -1893,7 +1893,7 @@ static bool run_policy_diagnostics(
         log.find("free=") != std::string::npos &&
         log.find("reserve=0 MiB") != std::string::npos;
     const bool bypass = count_occurrences(log, "above max-batch=1") == 1;
-    const bool row_bypass = count_occurrences(log, "above row limit=64") == 1;
+    const bool row_bypass = count_occurrences(log, "above row limit=65536") == 1;
     const bool pool = count_occurrences(log, " pool[") == 1;
     const bool ok = census_waited && census_completed && configured &&
         capacity && bypass && row_bypass && pool;
