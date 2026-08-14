@@ -7,6 +7,7 @@
 #include "llama-adapter.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
+#include "llama-expert-swap.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -54,6 +55,18 @@ struct llama_context {
     //   - changing attention type
     //   - etc.
     void sched_reserve();
+
+    // load the expert tensors of the prompt-processing model into a host buffer
+    // the prompt-processing model must be the same architecture as the main model
+    // returns false on failure
+    bool set_prompt_processing_model(const std::string & path);
+
+    // switch the expert tensors between the decode model and the prompt-processing model
+    // triggers a full graph re-reservation, which flushes the MoE expert cache
+    // (evicting the current expert weights from VRAM)
+    void set_prompt_processing(bool enable);
+
+    bool prompt_processing_active() const;
 
     void synchronize();
 
@@ -288,6 +301,9 @@ private:
 
     llama_memory_ptr memory;
 
+    // runtime expert swapping between the decode and the prompt-processing model
+    llama_expert_swap_ptr expert_swap;
+
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
 
@@ -344,6 +360,10 @@ private:
     ggml_backend_sched_ptr sched;
 
     bool sched_need_reserve = true;
+
+    // keep the MoE expert cache session alive across sched_reserve() unless a
+    // swap explicitly evicts it (see set_prompt_processing())
+    bool preserve_moe_cache_session = true;
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;

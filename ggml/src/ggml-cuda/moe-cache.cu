@@ -1846,6 +1846,15 @@ static void moe_cache_free_device(moe_cache_device & device) {
     device.d_out_cap = 0;
     device.h_input_cap = 0;
     device.h_out_cap = 0;
+
+    // release the page locks held by the pinned experts so that a swapped-in
+    // model can pin its own host pages without hitting the locked limit
+    for (const auto & [key, bytes] : device.mlocked_experts) {
+        const void * base = (const char *) key.tensor +
+            (size_t) key.expert * bytes;
+        moe_cache_munlock_range(base, bytes);
+    }
+    device.mlocked_experts.clear();
 }
 
 static void moe_cache_session_destroy(void * opaque) {
@@ -3428,6 +3437,127 @@ extern "C" size_t ggml_moe_cache_trim(int device) {
     return freed;
 }
 
+static int moe_cache_hot_get(
+        void * opaque, const void * host_base, int32_t * ids, size_t capacity) {
+    moe_cache_session * session = (moe_cache_session *)opaque;
+    if (!session || !ids || capacity == 0) {
+        return 0;
+    }
+
+    size_t count = 0;
+    std::lock_guard<std::mutex> lock(session->mu);
+    for (auto & device_ptr : session->devices) {
+        for (auto & pool_ptr : device_ptr->pools) {
+            for (auto & slot : pool_ptr->slots) {
+                if (slot.state != moe_cache_slot_state::valid ||
+                    slot.key.tensor != host_base) {
+                    continue;
+                }
+                if (count >= capacity) {
+                    return (int) count;
+                }
+                ids[count++] = slot.key.expert;
+            }
+        }
+    }
+    return (int) count;
+}
+
+// install an expert into the pool without the demand-based admission, so that
+// explicitly requested experts are loaded ahead of the work that needs them
+static bool moe_cache_preload_install(
+        moe_cache_device & device, moe_cache_pool & pool, int pool_index,
+        const void * host_base, int32_t expert, size_t expert_size) {
+    if (pool.slab == nullptr) {
+        return false;
+    }
+
+    const moe_cache_key key{host_base, expert};
+    if (pool.map.find(key) != pool.map.end()) {
+        return false; // already resident
+    }
+
+    int slot_index = -1;
+    if (!pool.free_slots.empty()) {
+        slot_index = pool.free_slots.back();
+        pool.free_slots.pop_back();
+    } else {
+        // evict the least-recently-used expert that no node is reading
+        for (int candidate = pool.lru_head; candidate >= 0;
+             candidate = pool.slots[candidate].next) {
+            if (pool.slots[candidate].readers == 0) {
+                slot_index = candidate;
+                break;
+            }
+        }
+        if (slot_index < 0) {
+            return false;
+        }
+        moe_cache_slot_reset(pool, slot_index, false);
+        device.evictions++;
+    }
+
+    moe_cache_slot & slot = pool.slots[slot_index];
+    slot.key = key;
+    slot.generation++;
+    slot.readers = 0;
+    slot.state = moe_cache_slot_state::copying;
+    try {
+        const auto inserted = pool.map.emplace(key, slot_index);
+        if (!inserted.second) {
+            moe_cache_slot_reset(pool, slot_index, true);
+            return false;
+        }
+        const void * source =
+            (const char *) host_base + (size_t) expert * expert_size;
+        device.queue.push_back({
+                pool_index, slot_index, slot.generation,
+                key, source, expert_size});
+        device.queued_bytes += expert_size;
+    } catch (...) {
+        moe_cache_slot_reset(pool, slot_index, true);
+        return false;
+    }
+    device.inserts++;
+    return true;
+}
+
+static void moe_cache_preload(
+        void * opaque, const ggml_moe_cache_tensor_desc * desc,
+        const int32_t * ids, size_t n_ids) {
+    moe_cache_session * session = (moe_cache_session *)opaque;
+    if (!session || !desc || !ids || n_ids == 0) {
+        return;
+    }
+
+    moe_cache_session_enter(session);
+    void * opaque_node = moe_cache_begin(
+            desc->name, desc->data, desc->expert_size,
+            desc->n_in, desc->n_out, desc->type, desc->n_expert,
+            /*.n_tokens =*/ 0, /*.n_rows =*/ 0);
+    if (opaque_node) {
+        moe_cache_node * node = (moe_cache_node *)opaque_node;
+        bool wake_worker = false;
+        {
+            std::lock_guard<std::mutex> lock(session->mu);
+            for (size_t i = 0; i < n_ids; ++i) {
+                const int32_t expert = ids[i];
+                if (expert < 0 || expert >= node->n_expert) {
+                    continue;
+                }
+                wake_worker |= moe_cache_preload_install(
+                        *node->device, *node->pool, node->pool_index,
+                        node->host_base, expert, node->expert_size);
+            }
+        }
+        if (wake_worker) {
+            session->cv.notify_all();
+        }
+        moe_cache_end(opaque_node);
+    }
+    moe_cache_session_leave(session);
+}
+
 void ggml_moe_cache_register(const void * owner) {
     if (ggml_moe_cache.owner && ggml_moe_cache.owner != owner) {
         return;
@@ -3447,6 +3577,8 @@ void ggml_moe_cache_register(const void * owner) {
     ggml_moe_cache.end = moe_cache_end;
     ggml_moe_cache.fused_begin = moe_cache_fused_begin;
     ggml_moe_cache.invalidate = moe_cache_invalidate;
+    ggml_moe_cache.hot_get = moe_cache_hot_get;
+    ggml_moe_cache.preload = moe_cache_preload;
 }
 
 #endif

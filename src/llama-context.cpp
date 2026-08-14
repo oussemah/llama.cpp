@@ -484,6 +484,11 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
+    // restore the original expert tensors before the prompt-processing buffer is freed
+    if (expert_swap) {
+        llama_expert_swap_exit(expert_swap.get());
+    }
+
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
@@ -665,6 +670,14 @@ void llama_context::sched_reserve() {
 
     synchronize();
 
+    // keep the MoE expert cache session alive across the scheduler recreation
+    // unless the swap explicitly evicts it, so unrelated reserves (sampler
+    // changes, prompt-cache restores) do not throw away the cached experts
+    void * moe_session = nullptr;
+    if (preserve_moe_cache_session && sched) {
+        moe_session = ggml_backend_sched_detach_moe_cache_session(sched.get());
+    }
+
     const int64_t t_start_us = ggml_time_us();
 
     const uint32_t n_seqs = cparams.n_seq_max;
@@ -798,6 +811,10 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
+
+    if (moe_session) {
+        ggml_backend_sched_attach_moe_cache_session(sched.get(), moe_session);
+    }
 }
 
 void llama_context::synchronize() {
@@ -832,6 +849,103 @@ void llama_context::synchronize() {
 
     n_queued_tokens = 0;
     t_compute_start_us = 0;
+}
+
+bool llama_context::set_prompt_processing_model(const std::string & path) {
+    if (expert_swap) {
+        LLAMA_LOG_WARN("%s: prompt-processing model already loaded, replacing it\n", __func__);
+        llama_expert_swap_exit(expert_swap.get());
+        expert_swap.reset();
+    }
+
+    try {
+        expert_swap = llama_expert_swap_load(model, path.c_str());
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: failed to load prompt-processing model: %s\n", __func__, err.what());
+        expert_swap.reset();
+        return false;
+    }
+
+    LLAMA_LOG_INFO("%s: loaded %zu prompt-processing expert tensors (%.2f MiB)\n",
+            __func__, expert_swap->swaps.size(), expert_swap->total_bytes / 1024.0 / 1024.0);
+
+    return true;
+}
+
+void llama_context::set_prompt_processing(bool enable) {
+    if (!expert_swap) {
+        LLAMA_LOG_WARN("%s: no prompt-processing model loaded, ignoring\n", __func__);
+        return;
+    }
+    if (enable == llama_expert_swap_active(expert_swap.get())) {
+        return;
+    }
+
+    // remember which experts are currently resident in the MoE cache so that
+    // the same experts can be preloaded from the swapped-in tensors after the
+    // session is rebuilt. this keeps the cache warm without pinning the old
+    // expert data, so the newly active model has the full cache budget.
+    std::vector<std::vector<int32_t>> hot(expert_swap->swaps.size());
+    if (sched && ggml_moe_cache.hot_get) {
+        void * session = ggml_backend_sched_get_moe_cache_session(sched.get());
+        for (size_t i = 0; i < expert_swap->swaps.size(); ++i) {
+            ggml_tensor * t = expert_swap->swaps[i].tensor;
+            if (t == nullptr || t->data == nullptr || t->ne[2] <= 0) {
+                continue;
+            }
+            hot[i].resize((size_t) t->ne[2]);
+            const int n = ggml_moe_cache.hot_get(session, t->data, hot[i].data(), hot[i].size());
+            hot[i].resize(n > 0 ? (size_t) n : 0);
+        }
+    }
+
+    if (enable) {
+        llama_expert_swap_enter(expert_swap.get());
+    } else {
+        llama_expert_swap_exit(expert_swap.get());
+    }
+
+    // force a full re-reservation with the new expert tensors, and evict the
+    // previously resident experts so the newly active expert set gets the full
+    // cache budget (the hot experts are preloaded below)
+    preserve_moe_cache_session = false;
+    sched_need_reserve = true;
+    sched_reserve();
+    preserve_moe_cache_session = true;
+
+    // preload the experts that were hot before the swap from the newly active
+    // tensors, so the first batches do not start from a cold cache while the
+    // old expert data was already evicted
+    size_t n_preloaded = 0;
+    if (sched && ggml_moe_cache.preload) {
+        void * session = ggml_backend_sched_get_moe_cache_session(sched.get());
+        for (size_t i = 0; i < expert_swap->swaps.size(); ++i) {
+            if (hot[i].empty()) {
+                continue;
+            }
+            ggml_tensor * t = expert_swap->swaps[i].tensor;
+            if (t == nullptr || t->data == nullptr || t->nb[2] == 0) {
+                continue;
+            }
+            ggml_moe_cache_tensor_desc desc = {
+                /*.name        =*/ ggml_get_name(t),
+                /*.data        =*/ t->data,
+                /*.expert_size =*/ (size_t) t->nb[2],
+                /*.n_in        =*/ t->ne[0],
+                /*.n_out       =*/ t->ne[1],
+                /*.n_expert    =*/ t->ne[2],
+                /*.type        =*/ (int32_t) t->type,
+            };
+            ggml_moe_cache.preload(session, &desc, hot[i].data(), hot[i].size());
+            n_preloaded += hot[i].size();
+        }
+    }
+    LLAMA_LOG_INFO("%s: %s expert cache: preloading %zu previously-hot experts\n",
+            __func__, enable ? "prompt-processing" : "decode", n_preloaded);
+}
+
+bool llama_context::prompt_processing_active() const {
+    return expert_swap && llama_expert_swap_active(expert_swap.get());
 }
 
 const llama_model & llama_context::get_model() const {
@@ -3834,6 +3948,18 @@ void llama_set_warmup(llama_context * ctx, bool warmup) {
 
 void llama_synchronize(llama_context * ctx) {
     ctx->synchronize();
+}
+
+bool llama_context_set_prompt_processing_model(llama_context * ctx, const char * path_prompt_processing) {
+    return ctx->set_prompt_processing_model(path_prompt_processing);
+}
+
+void llama_context_set_prompt_processing(llama_context * ctx, bool enable) {
+    ctx->set_prompt_processing(enable);
+}
+
+bool llama_context_prompt_processing_active(llama_context * ctx) {
+    return ctx->prompt_processing_active();
 }
 
 float * llama_get_logits(llama_context * ctx) {

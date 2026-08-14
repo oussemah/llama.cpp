@@ -1012,6 +1012,9 @@ private:
 
     llama_context * ctx_tgt = nullptr;
 
+    // true when the prompt-processing expert tensors are currently active
+    bool prompt_processing_active = false;
+
     server_batch batch;
 
     llama_model   * model_dft = nullptr;
@@ -1144,6 +1147,13 @@ private:
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
+
+        if (!params_base.model_prompt_processing.empty()) {
+            if (params_base.n_parallel != 1) {
+                SRV_ERR("%s", "--prompt-processing-model requires --parallel 1 (prompt-processing implies a single slot)\n");
+                return false;
+            }
+        }
 
         const bool has_mmproj = !params_base.mmproj.path.empty();
         const bool has_draft = params_base.speculative.has_dft();
@@ -1393,6 +1403,8 @@ private:
             return false;
         }
 
+        prompt_processing_active = false;
+
         vocab = llama_model_get_vocab(model_tgt);
 
         n_ctx = llama_n_ctx(ctx_tgt);
@@ -1457,6 +1469,20 @@ private:
                 params_base.n_cache_reuse = 0;
                 SRV_WRN("%s\n", "cache_reuse is not supported by multimodal, it will be disabled");
             }
+        }
+
+        if (!params_base.model_prompt_processing.empty()) {
+            if (callback_state) {
+                callback_state(SERVER_STATE_LOADING, {{"stage", "prompt_processing_model"}});
+            }
+
+            if (!llama_context_set_prompt_processing_model(ctx_tgt, params_base.model_prompt_processing.c_str())) {
+                SRV_ERR("failed to load prompt-processing model, '%s'\n", params_base.model_prompt_processing.c_str());
+                return false;
+            }
+
+            SRV_INF("prompt-processing model '%s' ready (min tokens = %d)\n",
+                    params_base.model_prompt_processing.c_str(), params_base.prompt_processing_min_tokens);
         }
 
         if (!llama_memory_can_shift(llama_get_memory(ctx_tgt))) {
@@ -3783,6 +3809,14 @@ private:
                                 break;
                             }
                         }
+
+                        // leave the last 4 prompt tokens for a separate batch so
+                        // they are decoded with the main model, matching the
+                        // checkpoint split above
+                        if (!params_base.model_prompt_processing.empty() &&
+                            slot.task->n_tokens() == slot.prompt.n_tokens() + 4) {
+                            break;
+                        }
                     }
 
                     // the number of tokens added to the batch for the current slot
@@ -3881,6 +3915,39 @@ private:
         for (int i = off; i < off + batch_view.n_tokens; ++i) {
             has_output |= batch.tokens[i].output;
         }
+
+        // switch the expert tensors to the prompt-processing model while
+        // decoding a prompt that has enough uncached tokens to justify the
+        // swap overhead; the final prompt batch is decoded with the main model
+        // so the first generated token is sampled from decode-model logits
+        if (!params_base.model_prompt_processing.empty()) {
+            bool use_pp = false;
+            if (params_base.n_parallel == 1 && !slots.empty()) {
+                const server_slot & slot = slots[0];
+                if (slot.state == SLOT_STATE_PROCESSING_PROMPT) {
+                    // only the tokens that are not cached are built by the
+                    // prompt-processing experts; a mostly-cached prompt is not
+                    // worth the swap time
+                    use_pp = slot.task->n_tokens() - slot.n_prompt_tokens_cache >= params_base.prompt_processing_min_tokens;
+                }
+            }
+            if (use_pp != prompt_processing_active) {
+                SRV_INF("switching expert tensors to the %s model\n",
+                        use_pp ? "prompt-processing" : "decode");
+                llama_context_set_prompt_processing(ctx_tgt, use_pp);
+                prompt_processing_active = use_pp;
+            }
+        }
+
+        // yield to the queue, so we can still handle metrics tasks while decoding
+        // note: the sync is done here too, so that the wait is also covered by the yield
+        int ret = 0;
+        queue_tasks.yield_to_queue([&]() {
+            ret = llama_decode(ctx_tgt, batch_view);
+            if (ret == 0 && has_output) {
+                llama_synchronize(ctx_tgt);
+            }
+        });
 
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield

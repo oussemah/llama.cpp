@@ -286,6 +286,10 @@ endif()
 
 llama_build_and_test(test-moe-cache-fit.cpp)
 
+llama_build(test-expert-swap.cpp)
+llama_test(test-expert-swap LABEL "main;model")
+set_tests_properties(test-expert-swap PROPERTIES TIMEOUT 120)
+
 llama_build_and_test(test-model-load-cancel.cpp LABEL "model")
 llama_build_and_test(test-autorelease.cpp       LABEL "model")
 llama_build_and_test(test-backend-sampler.cpp   LABEL "model")

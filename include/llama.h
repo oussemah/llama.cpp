@@ -1027,6 +1027,22 @@ extern "C" {
     // and is not necessary to call it explicitly in most cases
     LLAMA_API void llama_synchronize(struct llama_context * ctx);
 
+    // Load the expert tensors of the prompt-processing model into the context.
+    // The prompt-processing model must be the same architecture as the main model;
+    // only the per-expert weight tensors are loaded and swapped at runtime.
+    // The main model expert tensors must be host-resident (e.g. MoE expert cache enabled).
+    // Returns true on success.
+    LLAMA_API bool llama_context_set_prompt_processing_model(struct llama_context * ctx, const char * path_prompt_processing);
+
+    // Switch the expert tensors between the decode model and the prompt-processing model.
+    // Rebuilds the compute graph and flushes the MoE expert cache, evicting the
+    // current experts from VRAM when enabling. Requires a successful call to
+    // llama_context_set_prompt_processing_model().
+    LLAMA_API void llama_context_set_prompt_processing(struct llama_context * ctx, bool enable);
+
+    // Returns true if the prompt-processing experts are currently active.
+    LLAMA_API bool llama_context_prompt_processing_active(struct llama_context * ctx);
+
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
     // in the order they have appeared in the batch.

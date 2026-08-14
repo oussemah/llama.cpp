@@ -4209,6 +4209,29 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_MODEL"));
     add_opt(common_arg(
+        {"--prompt-processing-model"}, "FNAME",
+        "lower-quant prompt-processing model. during prompt processing the per-expert tensors "
+        "of the main model are replaced with this model's experts, speeding up long prompts "
+        "at the cost of some initial quality. requires --parallel 1 and a host-resident MoE expert cache. "
+        "(default: unused)",
+        [](common_params & params, const std::string & value) {
+            params.model_prompt_processing = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_PROMPT_PROCESSING_MODEL"));
+    add_opt(common_arg(
+        {"--prompt-processing-min-tokens"}, "N",
+        string_format("minimum number of tokens (excluding cached ones) to process with the "
+                "prompt-processing model; smaller prompts are processed with the main model "
+                "(default: %d)",
+                params.prompt_processing_min_tokens),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("prompt-processing-min-tokens must be non-negative");
+            }
+            params.prompt_processing_min_tokens = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_PROMPT_PROCESSING_MIN_TOKENS"));
+    add_opt(common_arg(
         {"--spec-type"}, common_speculative_all_types_str(),
         string_format("comma-separated list of types of speculative decoding to use (default: %s)\n",
             common_speculative_type_name_str(params.speculative.types).c_str()),

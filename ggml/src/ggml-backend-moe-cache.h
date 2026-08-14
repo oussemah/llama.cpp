@@ -102,12 +102,29 @@ struct ggml_moe_cache_api {
 
     // Host buffer mutation or teardown notification. Sessions cancel or finish any fill that still reads the supplied range before this call returns.
     void (*invalidate)(const void * base, size_t size);
+
+    // returns the number of experts currently resident in the cache for the
+    // tensor whose data begins at host_base, writing up to `capacity` expert
+    // ids to `ids`
+    int (*hot_get)(void * session, const void * host_base, int32_t * ids, size_t capacity);
+
+    // best-effort: enqueue cache fills for the given experts of the tensor,
+    // bypassing the demand admission so explicitly requested experts are loaded
+    void (*preload)(void * session, const struct ggml_moe_cache_tensor_desc * desc,
+                    const int32_t * ids, size_t n_ids);
 };
 
 GGML_API struct ggml_moe_cache_api ggml_moe_cache;
 GGML_API void ggml_moe_cache_unregister(const void * owner);
 GGML_API void ggml_backend_sched_set_moe_cache(
         ggml_backend_sched_t sched, enum ggml_moe_cache_mode mode, size_t budget_mib);
+GGML_API void * ggml_backend_sched_get_moe_cache_session(ggml_backend_sched_t sched);
+
+// release the MoE expert cache session from the scheduler's ownership so that
+// it survives a scheduler recreation (the cached experts stay resident)
+GGML_API void * ggml_backend_sched_detach_moe_cache_session(ggml_backend_sched_t sched);
+// take ownership of a previously detached session, replacing any current one
+GGML_API void ggml_backend_sched_attach_moe_cache_session(ggml_backend_sched_t sched, void * session);
 
 #ifdef __cplusplus
 }

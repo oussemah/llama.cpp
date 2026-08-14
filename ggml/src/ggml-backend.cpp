@@ -1985,6 +1985,27 @@ void ggml_backend_sched_set_moe_cache(
             cache_backends, sched->n_backends, &config);
 }
 
+void * ggml_backend_sched_get_moe_cache_session(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    return sched->moe_cache_session;
+}
+
+void * ggml_backend_sched_detach_moe_cache_session(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    void * session = sched->moe_cache_session;
+    sched->moe_cache_session = nullptr;
+    return session;
+}
+
+void ggml_backend_sched_attach_moe_cache_session(ggml_backend_sched_t sched, void * session) {
+    GGML_ASSERT(sched);
+    if (sched->moe_cache_session && sched->moe_cache_session != session &&
+        ggml_moe_cache.session_destroy) {
+        ggml_moe_cache.session_destroy(sched->moe_cache_session);
+    }
+    sched->moe_cache_session = session;
+}
+
 void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     if (sched == NULL) {
         return;

@@ -507,6 +507,12 @@ struct common_params {
 
     struct common_params_model model;
 
+    // prompt-processing model: a lower-quant variant of the main model used to
+    // process long prompts faster. only the per-expert tensors are swapped in
+    // at prompt processing time, then swapped back out before decoding
+    std::string model_prompt_processing        = ""; // path to the prompt-processing model
+    int32_t     prompt_processing_min_tokens   = 2048; // prompts shorter than this are processed with the main model
+
     std::set<std::string> model_alias;     // model aliases                                                 // NOLINT
     std::set<std::string> model_tags;      // model tags (informational, not used for routing)              // NOLINT
     std::string hf_token             = ""; // HF token (aka bearer token)                                   // NOLINT
