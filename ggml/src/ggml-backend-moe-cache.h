@@ -112,6 +112,14 @@ struct ggml_moe_cache_api {
     // bypassing the demand admission so explicitly requested experts are loaded
     void (*preload)(void * session, const struct ggml_moe_cache_tensor_desc * desc,
                     const int32_t * ids, size_t n_ids);
+
+    // optional expert-routing trace, NULL when disabled. called once per
+    // planned or fused node with the full routed expert id array, so the
+    // caller can correlate the decode routing with the next prompt routing
+    void (*trace_experts)(const char * tensor_name, const int32_t * ids,
+                          int n_ids, int64_t n_tokens);
+    // optional per-graph boundary hook, called once around each graph compute
+    void (*trace_step)(bool enter);
 };
 
 GGML_API struct ggml_moe_cache_api ggml_moe_cache;

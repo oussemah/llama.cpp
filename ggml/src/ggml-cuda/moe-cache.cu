@@ -304,6 +304,7 @@ struct moe_cache_node {
     int64_t n_expert = 0;
     int64_t n_tokens = 0;
     int wtype = -1;
+    const char * name = nullptr;
     std::unique_lock<std::mutex> dispatch_lock;
     // one entry per planned cache hit (2 for fused gate+up rows); grows with
     // the node so prompt batches with thousands of rows fit
@@ -2319,6 +2320,7 @@ static void * moe_cache_begin(
     node->n_expert = n_expert;
     node->n_tokens = n_tokens;
     node->wtype = wtype;
+    node->name = name;
     node->pins.reserve((size_t)n_rows);
     node->dispatch_lock = std::move(dispatch_lock);
     return node.release();
@@ -2554,6 +2556,14 @@ static int moe_cache_plan(
         return 0;
     }
     node->planned = true;
+
+    // expert routing trace hook: the ids array carries the routed expert
+    // distribution of this node, which the llama layer correlates across the
+    // decode/prompt swap boundary
+    if (ggml_moe_cache.trace_experts) {
+        ggml_moe_cache.trace_experts(node->name, ids, n_ids, node->n_tokens);
+    }
+
     for (int index = 0; index < n_ids; index++) {
         slot_indices[index] = -1;
     }
@@ -2996,6 +3006,14 @@ static void * moe_cache_fused_begin(
         if (!act_rows[index]) {
             return nullptr;
         }
+    }
+
+    // expert routing trace hook: the fused node routes one expert set for both
+    // the up and the gate tensor, so trace it under both tensor names to match
+    // the separate MUL_MAT_ID routing that prompt batches produce
+    if (ggml_moe_cache.trace_experts) {
+        ggml_moe_cache.trace_experts(up->name, ids, n_ids, n_tokens);
+        ggml_moe_cache.trace_experts(gate->name, ids, n_ids, n_tokens);
     }
 
     moe_cache_session * session = g_session_stack.back().active;

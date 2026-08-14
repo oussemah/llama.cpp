@@ -1043,6 +1043,12 @@ extern "C" {
     // Returns true if the prompt-processing experts are currently active.
     LLAMA_API bool llama_context_prompt_processing_active(struct llama_context * ctx);
 
+    // Enable the expert routing trace. Logs the Jaccard overlap / hit rate of
+    // the last ~100 decode tokens' expert distribution as a predictor of the
+    // next prompt-processing routing at each swap. Requires a prompt-processing
+    // model and a single context. Returns false if tracing cannot start.
+    LLAMA_API bool llama_context_enable_expert_trace(struct llama_context * ctx);
+
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
     // in the order they have appeared in the batch.

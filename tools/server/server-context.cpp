@@ -1483,6 +1483,14 @@ private:
 
             SRV_INF("prompt-processing model '%s' ready (min tokens = %d)\n",
                     params_base.model_prompt_processing.c_str(), params_base.prompt_processing_min_tokens);
+
+            if (params_base.expert_trace) {
+                if (!llama_context_enable_expert_trace(ctx_tgt)) {
+                    SRV_ERR("%s", "failed to enable expert routing trace\n");
+                    return false;
+                }
+                SRV_INF("%s", "expert routing trace enabled\n");
+            }
         }
 
         if (!llama_memory_can_shift(llama_get_memory(ctx_tgt))) {

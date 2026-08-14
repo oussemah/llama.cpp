@@ -4232,6 +4232,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_PROMPT_PROCESSING_MIN_TOKENS"));
     add_opt(common_arg(
+        {"--expert-trace"},
+        "log the expert routing distribution during decode and prompt processing, "
+        "and report the Jaccard overlap / hit rate at each prompt-processing swap. "
+        "requires --prompt-processing-model. (default: disabled)",
+        [](common_params & params) {
+            params.expert_trace = true;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_EXPERT_TRACE"));
+    add_opt(common_arg(
         {"--spec-type"}, common_speculative_all_types_str(),
         string_format("comma-separated list of types of speculative decoding to use (default: %s)\n",
             common_speculative_type_name_str(params.speculative.types).c_str()),

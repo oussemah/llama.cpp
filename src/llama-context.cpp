@@ -23,6 +23,11 @@
 #include <stdexcept>
 #include <string>
 
+// the expert routing trace is a single-context feature (--parallel 1); this
+// global points at the context that enabled it so the compute-thread hooks can
+// reach the collector that survives the swap
+static llama_context * g_expert_trace_ctx = nullptr;
+
 //
 // llama_context
 //
@@ -484,6 +489,13 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
+    // detach the compute-thread trace hooks before the context is freed
+    if (g_expert_trace_ctx == this) {
+        g_expert_trace_ctx = nullptr;
+        ggml_moe_cache.trace_experts = nullptr;
+        ggml_moe_cache.trace_step = nullptr;
+    }
+
     // restore the original expert tensors before the prompt-processing buffer is freed
     if (expert_swap) {
         llama_expert_swap_exit(expert_swap.get());
@@ -881,6 +893,72 @@ void llama_context::set_prompt_processing(bool enable) {
         return;
     }
 
+    // expert routing trace: decode -> prompt snapshots the decode window as
+    // the predictor set; prompt -> decode logs the Jaccard overlap / hit rate
+    if (expert_trace && expert_trace->enabled) {
+        std::lock_guard<std::mutex> lock(expert_trace->mu);
+        if (enable) {
+            expert_trace_state & t = *expert_trace;
+            t.decode_snapshot.clear();
+            for (const auto & [key, seq] : t.decode_last_seen) {
+                if (t.decode_token_seq - seq <= expert_trace_state::WINDOW_TOKENS) {
+                    t.decode_snapshot.insert(key);
+                }
+            }
+            t.decode_snapshot_tokens = t.decode_token_seq;
+            t.prompt_set.clear();
+            t.prompt_tokens = 0;
+            t.in_prompt = true;
+        } else {
+            expert_trace_state & t = *expert_trace;
+            t.in_prompt = false;
+            t.n_transitions++;
+            // Jaccard(A, B) and hit rate of A (decode window) as predictor of
+            // B (prompt routing)
+            size_t inter = 0;
+            for (const auto & key : t.prompt_set) {
+                if (t.decode_snapshot.count(key)) {
+                    inter++;
+                }
+            }
+            const size_t n_dec = t.decode_snapshot.size();
+            const size_t n_prompt = t.prompt_set.size();
+            const size_t uni = n_dec + n_prompt - inter;
+            const double jaccard = uni ? (double) inter / uni : 0.0;
+            const double hit_rate = n_prompt ? (double) inter / n_prompt : 0.0;
+            const double coverage = n_dec ? (double) inter / n_dec : 0.0;
+            LLAMA_LOG_INFO("%s: expert trace swap #%lld: decode window %zu experts "
+                    "(%lld tokens) vs prompt %zu experts (%lld tokens): "
+                    "intersection %zu, Jaccard %.4f, hit-rate %.4f (prompt covered by decode), "
+                    "coverage %.4f (decode reused in prompt)\n",
+                    __func__, (long long) t.n_transitions,
+                    n_dec, (long long) t.decode_snapshot_tokens,
+                    n_prompt, (long long) t.prompt_tokens,
+                    inter, jaccard, hit_rate, coverage);
+
+            // per-tensor breakdown, for the tensors the prompt actually routed
+            std::map<std::string, std::pair<size_t, size_t>> tensor_stats;
+            for (const auto & key : t.prompt_set) {
+                tensor_stats[key.name].first++;
+                if (t.decode_snapshot.count(key)) {
+                    tensor_stats[key.name].second++;
+                }
+            }
+            for (const auto & [name, stats] : tensor_stats) {
+                LLAMA_LOG_INFO("%s:   tensor %s: prompt experts %zu, overlap with decode %zu (%.4f)\n",
+                        __func__, name.c_str(), stats.first, stats.second,
+                        stats.first ? (double) stats.second / stats.first : 0.0);
+            }
+
+            t.decode_last_seen.clear();
+            t.decode_token_seq = 0;
+            t.decode_snapshot.clear();
+            t.decode_snapshot_tokens = 0;
+            t.prompt_set.clear();
+            t.prompt_tokens = 0;
+        }
+    }
+
     // remember which experts are currently resident in the MoE cache so that
     // the same experts can be preloaded from the swapped-in tensors after the
     // session is rebuilt. this keeps the cache warm without pinning the old
@@ -946,6 +1024,78 @@ void llama_context::set_prompt_processing(bool enable) {
 
 bool llama_context::prompt_processing_active() const {
     return expert_swap && llama_expert_swap_active(expert_swap.get());
+}
+
+void llama_context::expert_trace_experts(
+        const char * tensor_name, const int32_t * ids, int n_ids, int64_t n_tokens) {
+    if (!expert_trace || !expert_trace->enabled) {
+        return;
+    }
+    expert_trace_state & t = *expert_trace;
+    std::lock_guard<std::mutex> lock(t.mu);
+    t.step_tokens = n_tokens;
+    for (int i = 0; i < n_ids; i++) {
+        t.step_experts.insert({tensor_name, ids[i]});
+    }
+}
+
+void llama_context::expert_trace_step(bool enter) {
+    if (!expert_trace || !expert_trace->enabled) {
+        return;
+    }
+    expert_trace_state & t = *expert_trace;
+    std::lock_guard<std::mutex> lock(t.mu);
+    if (enter) {
+        t.step_experts.clear();
+        t.step_tokens = 0;
+        return;
+    }
+    if (t.step_tokens <= 0 || t.step_experts.empty()) {
+        return;
+    }
+    if (t.in_prompt) {
+        t.prompt_tokens += t.step_tokens;
+        for (const auto & key : t.step_experts) {
+            t.prompt_set.insert(key);
+        }
+        return;
+    }
+    // decode: roll the window forward, evicting experts last seen more than
+    // WINDOW_TOKENS tokens ago
+    const int64_t window = expert_trace_state::WINDOW_TOKENS;
+    t.decode_token_seq += t.step_tokens;
+    for (const auto & key : t.step_experts) {
+        t.decode_last_seen[key] = t.decode_token_seq;
+    }
+    for (auto it = t.decode_last_seen.begin(); it != t.decode_last_seen.end();) {
+        if (t.decode_token_seq - it->second > window) {
+            it = t.decode_last_seen.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    t.step_experts.clear();
+}
+
+// enable expert routing trace. returns true if tracing is now active.
+bool llama_context::enable_expert_trace() {
+    if (!expert_swap) {
+        return false;
+    }
+    g_expert_trace_ctx = this;
+    expert_trace = std::make_unique<expert_trace_state>();
+    expert_trace->enabled = true;
+    ggml_moe_cache.trace_experts = [](const char * name, const int32_t * ids, int n_ids, int64_t n_tokens) {
+        if (g_expert_trace_ctx) {
+            g_expert_trace_ctx->expert_trace_experts(name, ids, n_ids, n_tokens);
+        }
+    };
+    ggml_moe_cache.trace_step = [](bool enter) {
+        if (g_expert_trace_ctx) {
+            g_expert_trace_ctx->expert_trace_step(enter);
+        }
+    };
+    return true;
 }
 
 const llama_model & llama_context::get_model() const {
@@ -3960,6 +4110,10 @@ void llama_context_set_prompt_processing(llama_context * ctx, bool enable) {
 
 bool llama_context_prompt_processing_active(llama_context * ctx) {
     return ctx->prompt_processing_active();
+}
+
+bool llama_context_enable_expert_trace(llama_context * ctx) {
+    return ctx->enable_expert_trace();
 }
 
 float * llama_get_logits(llama_context * ctx) {

@@ -1672,9 +1672,15 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             } else {
                 leave = nullptr;
             }
+            if (ggml_moe_cache.trace_step) {
+                ggml_moe_cache.trace_step(true);
+            }
         }
 
         ~moe_cache_scope() {
+            if (ggml_moe_cache.trace_step) {
+                ggml_moe_cache.trace_step(false);
+            }
             if (leave) {
                 leave(session);
             }

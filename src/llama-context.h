@@ -13,6 +13,9 @@
 #include "ggml-opt.h"
 
 #include <map>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 struct llama_model;
@@ -67,6 +70,52 @@ struct llama_context {
     void set_prompt_processing(bool enable);
 
     bool prompt_processing_active() const;
+
+    // enable the expert routing trace; returns false if no prompt-processing
+    // model is loaded. single-context feature (--parallel 1)
+    bool enable_expert_trace();
+
+    // expert routing trace: correlates the expert distribution used during the
+    // last ~100 decode tokens with the next prompt-processing batches. fed by
+    // the moe-cache expert hooks; the state lives here so it survives the swap
+    struct expert_trace_state {
+        static constexpr int64_t WINDOW_TOKENS = 100;
+        bool enabled = false;
+        bool in_prompt = false;
+        // decode window: experts routed in the last WINDOW_TOKENS decode tokens
+        // keyed by (tensor name, expert id)
+        struct decode_key {
+            const char * name;
+            int32_t expert;
+            bool operator==(const decode_key & o) const {
+                return name == o.name && expert == o.expert;
+            }
+        };
+        struct decode_key_hash {
+            size_t operator()(const decode_key & k) const {
+                return (uintptr_t)k.name * 0x9e3779b97f4a7c15ULL ^
+                    (uint32_t)k.expert;
+            }
+        };
+        // per graph step accumulator
+        int64_t step_tokens = 0;
+        std::unordered_set<decode_key, decode_key_hash> step_experts;
+        // rolling decode window: expert -> last token sequence
+        std::unordered_map<decode_key, int64_t, decode_key_hash> decode_last_seen;
+        int64_t decode_token_seq = 0;
+        // snapshot taken when entering the prompt phase
+        std::unordered_set<decode_key, decode_key_hash> decode_snapshot;
+        int64_t decode_snapshot_tokens = 0;
+        // prompt phase accumulators
+        std::unordered_set<decode_key, decode_key_hash> prompt_set;
+        int64_t prompt_tokens = 0;
+        // stats
+        int64_t n_transitions = 0;
+        std::mutex mu;
+    };
+
+    void expert_trace_experts(const char * tensor_name, const int32_t * ids, int n_ids, int64_t n_tokens);
+    void expert_trace_step(bool enter);
 
     void synchronize();
 
@@ -303,6 +352,9 @@ private:
 
     // runtime expert swapping between the decode and the prompt-processing model
     llama_expert_swap_ptr expert_swap;
+
+    // expert routing trace state (owned here so it survives the swap)
+    std::unique_ptr<expert_trace_state> expert_trace;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
