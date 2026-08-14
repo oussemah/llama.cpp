@@ -2801,6 +2801,68 @@ static bool run_admission_policy(
     return ok;
 }
 
+static bool run_preload_pool(
+        ggml_backend_t cuda, ggml_backend_t cpu,
+        log_capture & capture) {
+    configure_cache(nullptr);
+    capture.clear();
+
+    void * session = create_direct_session(cuda, cpu);
+    if (!session) {
+        fprintf(stderr, "cache-preload-pool: failed to create session\n");
+        return false;
+    }
+
+    constexpr int64_t preload_n_in = 512;
+    constexpr int64_t preload_n_out = 64;
+    constexpr int64_t preload_n_expert = 64;
+    const size_t expert_size =
+        ggml_row_size(GGML_TYPE_Q4_0, preload_n_in) * preload_n_out;
+    std::vector<std::vector<uint8_t>> weights(
+            4, std::vector<uint8_t>(expert_size * preload_n_expert));
+
+    // several tensors of the same shape, like the swapped expert set
+    std::vector<std::string> names;
+    std::vector<ggml_moe_cache_tensor_desc> descs;
+    for (int i = 0; i < 4; i++) {
+        names.push_back("blk." + std::to_string(3 + i) + ".ffn_up_exps.weight");
+        descs.push_back({names.back().c_str(), weights[i].data(), expert_size,
+                preload_n_in, preload_n_out, preload_n_expert,
+                (int32_t) GGML_TYPE_Q4_0});
+    }
+
+    ggml_moe_cache.session_enter(session);
+    // fresh session: no tensor visited yet. the swap registers all expert
+    // shapes and builds their pools before preloading, because the demand
+    // driven pool build only fires after a full revisit cycle that a short
+    // prompt phase never reaches
+    if (ggml_moe_cache.build_pools) {
+        ggml_moe_cache.build_pools(session, descs.data(), descs.size());
+    }
+    const bool pool_ready = direct_begin_ready(
+            descs[0].name, descs[0].data, expert_size,
+            preload_n_in, preload_n_out, GGML_TYPE_Q4_0, preload_n_expert);
+    // the preloaded experts must become resident in that pool
+    const int32_t preload_ids[] = { 0, 1, 2 };
+    ggml_moe_cache.preload(session, &descs[0], preload_ids, 3);
+    bool resident = false;
+    for (int attempt = 0; attempt < 100; attempt++) {
+        if (direct_plan_one(
+                descs[0].name, descs[0].data, expert_size,
+                preload_n_in, preload_n_out, GGML_TYPE_Q4_0, preload_n_expert, 0) == 1) {
+            resident = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ggml_moe_cache.session_leave(session);
+    ggml_moe_cache.session_destroy(session);
+
+    const bool ok = pool_ready && resident;
+    printf("cache-preload-pool: %s\n", ok ? "OK" : "FAIL");
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -3110,6 +3172,7 @@ int main() {
     ok &= run_shared_budget(cuda, cpu, capture);
     ok &= run_route_override(cuda_device, cuda, cpu, capture);
     ok &= run_admission_policy(cuda, cpu, capture);
+    ok &= run_preload_pool(cuda, cpu, capture);
 
     free_graph(clamped_fused_graph);
     free_graph(fused_graph);

@@ -113,6 +113,12 @@ struct ggml_moe_cache_api {
     void (*preload)(void * session, const struct ggml_moe_cache_tensor_desc * desc,
                     const int32_t * ids, size_t n_ids);
 
+    // register the given tensor shapes and build their expert pools. the swap
+    // calls this before preloading, since the demand-driven pool build only
+    // fires after a full revisit cycle that a short prompt phase never reaches
+    void (*build_pools)(void * session, const struct ggml_moe_cache_tensor_desc * descs,
+                        size_t n_descs);
+
     // optional expert-routing trace, NULL when disabled. called once per
     // planned or fused node with the full routed expert id array, so the
     // caller can correlate the decode routing with the next prompt routing

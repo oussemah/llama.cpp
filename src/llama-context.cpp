@@ -991,10 +991,31 @@ void llama_context::set_prompt_processing(bool enable) {
     sched_reserve();
     preserve_moe_cache_session = true;
 
-    // preload the experts that were hot before the swap from the newly active
-    // tensors, so the first batches do not start from a cold cache while the
-    // old expert data was already evicted
+    // build the expert pools for every swapped tensor, then preload the experts
+    // that were hot before the swap from the newly active tensors, so the first
+    // batches do not start from a cold cache while the old data was evicted
     size_t n_preloaded = 0;
+    if (sched && ggml_moe_cache.build_pools) {
+        void * session = ggml_backend_sched_get_moe_cache_session(sched.get());
+        std::vector<ggml_moe_cache_tensor_desc> descs;
+        descs.reserve(expert_swap->swaps.size());
+        for (size_t i = 0; i < expert_swap->swaps.size(); ++i) {
+            ggml_tensor * t = expert_swap->swaps[i].tensor;
+            if (t == nullptr || t->data == nullptr || t->nb[2] == 0) {
+                continue;
+            }
+            descs.push_back({
+                /*.name        =*/ ggml_get_name(t),
+                /*.data        =*/ t->data,
+                /*.expert_size =*/ (size_t) t->nb[2],
+                /*.n_in        =*/ t->ne[0],
+                /*.n_out       =*/ t->ne[1],
+                /*.n_expert    =*/ t->ne[2],
+                /*.type        =*/ (int32_t) t->type,
+            });
+        }
+        ggml_moe_cache.build_pools(session, descs.data(), descs.size());
+    }
     if (sched && ggml_moe_cache.preload) {
         void * session = ggml_backend_sched_get_moe_cache_session(sched.get());
         for (size_t i = 0; i < expert_swap->swaps.size(); ++i) {

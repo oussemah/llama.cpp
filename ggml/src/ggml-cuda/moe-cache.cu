@@ -3573,10 +3573,12 @@ static void moe_cache_preload(
     }
 
     moe_cache_session_enter(session);
+    // a synthetic 1-token node routes the tensor to a device and discovers the
+    // expert pool; begin() rejected n_tokens=0, which made the preload a no-op
     void * opaque_node = moe_cache_begin(
             desc->name, desc->data, desc->expert_size,
             desc->n_in, desc->n_out, desc->type, desc->n_expert,
-            /*.n_tokens =*/ 0, /*.n_rows =*/ 0);
+            /*.n_tokens =*/ 1, /*.n_rows =*/ 1);
     if (opaque_node) {
         moe_cache_node * node = (moe_cache_node *)opaque_node;
         bool wake_worker = false;
@@ -3596,6 +3598,43 @@ static void moe_cache_preload(
             session->cv.notify_all();
         }
         moe_cache_end(opaque_node);
+    }
+    moe_cache_session_leave(session);
+}
+
+// register every prompt-processing expert tensor shape and build the pools for
+// them. the swap calls this before preloading experts, because the demand-driven
+// pool build only fires after a full revisit cycle, which a short prompt phase
+// never reaches. sizing uses the complete shape inventory, not a single tensor.
+static void moe_cache_build_pools(
+        void * opaque, const ggml_moe_cache_tensor_desc * descs, size_t n_descs) {
+    moe_cache_session * session = (moe_cache_session *)opaque;
+    if (!session || !descs || n_descs == 0) {
+        return;
+    }
+
+    moe_cache_session_enter(session);
+    // pass 1: route every tensor so its shape and entry count are registered on
+    // the owning device. begin() returns nullptr when no pool exists yet, which
+    // is fine - we only need the shape inventory here
+    for (size_t i = 0; i < n_descs; i++) {
+        const ggml_moe_cache_tensor_desc & desc = descs[i];
+        void * opaque_node = moe_cache_begin(
+                desc.name, desc.data, desc.expert_size,
+                desc.n_in, desc.n_out, desc.type, desc.n_expert,
+                /*.n_tokens =*/ 1, /*.n_rows =*/ 1);
+        if (opaque_node) {
+            moe_cache_end(opaque_node);
+        }
+    }
+    // pass 2: build the pools on every device from the complete inventory
+    {
+        std::lock_guard<std::mutex> lock(session->mu);
+        for (const auto & device_ptr : session->devices) {
+            if (!device_ptr->dead.load()) {
+                moe_cache_build_pending(*session, *device_ptr);
+            }
+        }
     }
     moe_cache_session_leave(session);
 }
@@ -3621,6 +3660,7 @@ void ggml_moe_cache_register(const void * owner) {
     ggml_moe_cache.invalidate = moe_cache_invalidate;
     ggml_moe_cache.hot_get = moe_cache_hot_get;
     ggml_moe_cache.preload = moe_cache_preload;
+    ggml_moe_cache.build_pools = moe_cache_build_pools;
 }
 
 #endif
