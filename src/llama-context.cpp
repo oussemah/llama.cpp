@@ -294,6 +294,15 @@ llama_context::llama_context(
         }
     }
 
+    {
+        const char * LLAMA_EXPERT_SWAP_NO_PRELOAD = getenv("LLAMA_EXPERT_SWAP_NO_PRELOAD");
+        expert_swap_no_preload = LLAMA_EXPERT_SWAP_NO_PRELOAD ? (atoi(LLAMA_EXPERT_SWAP_NO_PRELOAD) != 0) : expert_swap_no_preload;
+
+        if (expert_swap_no_preload) {
+            LLAMA_LOG_WARN("%s: expert swap preload disabled, starting each phase with a cold MoE cache\n", __func__);
+        }
+    }
+
     // ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
     cparams.n_ctx = GGML_PAD(cparams.n_ctx, 256);
 
@@ -963,8 +972,10 @@ void llama_context::set_prompt_processing(bool enable) {
     // the same experts can be preloaded from the swapped-in tensors after the
     // session is rebuilt. this keeps the cache warm without pinning the old
     // expert data, so the newly active model has the full cache budget.
+    // with LLAMA_EXPERT_SWAP_NO_PRELOAD the pools start cold and are filled by
+    // demand-driven admission instead
     std::vector<std::vector<int32_t>> hot(expert_swap->swaps.size());
-    if (sched && ggml_moe_cache.hot_get) {
+    if (!expert_swap_no_preload && sched && ggml_moe_cache.hot_get) {
         void * session = ggml_backend_sched_get_moe_cache_session(sched.get());
         for (size_t i = 0; i < expert_swap->swaps.size(); ++i) {
             ggml_tensor * t = expert_swap->swaps[i].tensor;
@@ -993,8 +1004,16 @@ void llama_context::set_prompt_processing(bool enable) {
 
     // build the expert pools for every swapped tensor, then preload the experts
     // that were hot before the swap from the newly active tensors, so the first
-    // batches do not start from a cold cache while the old data was evicted
+    // batches do not start from a cold cache while the old data was evicted.
+    // with LLAMA_EXPERT_SWAP_NO_PRELOAD only the pools are built, so the first
+    // batches warm the cache through the normal demand-driven admission path
     size_t n_preloaded = 0;
+    // a real prompt node routes n_expert_used experts per token, so the pools
+    // must reserve dispatch scratch for that row count, not for a 1-row node,
+    // or the dispatch budget check fails on every large node. the decode phase
+    // keeps the small fused-path reserve (n_rows = 0)
+    const int64_t n_rows = enable
+        ? (int64_t) model.hparams.n_expert_used * (int64_t) cparams.n_ubatch : 0;
     if (sched && ggml_moe_cache.build_pools) {
         void * session = ggml_backend_sched_get_moe_cache_session(sched.get());
         std::vector<ggml_moe_cache_tensor_desc> descs;
@@ -1012,11 +1031,12 @@ void llama_context::set_prompt_processing(bool enable) {
                 /*.n_out       =*/ t->ne[1],
                 /*.n_expert    =*/ t->ne[2],
                 /*.type        =*/ (int32_t) t->type,
+                /*.n_rows      =*/ n_rows,
             });
         }
         ggml_moe_cache.build_pools(session, descs.data(), descs.size());
     }
-    if (sched && ggml_moe_cache.preload) {
+    if (!expert_swap_no_preload && sched && ggml_moe_cache.preload) {
         void * session = ggml_backend_sched_get_moe_cache_session(sched.get());
         for (size_t i = 0; i < expert_swap->swaps.size(); ++i) {
             if (hot[i].empty()) {
@@ -1034,13 +1054,15 @@ void llama_context::set_prompt_processing(bool enable) {
                 /*.n_out       =*/ t->ne[1],
                 /*.n_expert    =*/ t->ne[2],
                 /*.type        =*/ (int32_t) t->type,
+                /*.n_rows      =*/ n_rows,
             };
             ggml_moe_cache.preload(session, &desc, hot[i].data(), hot[i].size());
             n_preloaded += hot[i].size();
         }
     }
-    LLAMA_LOG_INFO("%s: %s expert cache: preloading %zu previously-hot experts\n",
-            __func__, enable ? "prompt-processing" : "decode", n_preloaded);
+    LLAMA_LOG_INFO("%s: %s expert cache: preloading %zu previously-hot experts%s\n",
+            __func__, enable ? "prompt-processing" : "decode", n_preloaded,
+            expert_swap_no_preload ? " (disabled)" : "");
 }
 
 bool llama_context::prompt_processing_active() const {

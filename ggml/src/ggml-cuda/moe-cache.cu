@@ -3616,13 +3616,18 @@ static void moe_cache_build_pools(
     moe_cache_session_enter(session);
     // pass 1: route every tensor so its shape and entry count are registered on
     // the owning device. begin() returns nullptr when no pool exists yet, which
-    // is fine - we only need the shape inventory here
+    // is fine - we only need the shape inventory here. the node routes with the
+    // phase's real row count so the per-device scratch reserve is sized for the
+    // dispatch buffers a real node needs, leaving pool headroom; a synthetic
+    // 1-row node would let the pools consume the whole budget and then fail the
+    // dispatch budget check for every large prompt node
     for (size_t i = 0; i < n_descs; i++) {
         const ggml_moe_cache_tensor_desc & desc = descs[i];
+        const int64_t n_rows = desc.n_rows > 0 ? desc.n_rows : 1;
         void * opaque_node = moe_cache_begin(
                 desc.name, desc.data, desc.expert_size,
                 desc.n_in, desc.n_out, desc.type, desc.n_expert,
-                /*.n_tokens =*/ 1, /*.n_rows =*/ 1);
+                /*.n_tokens =*/ 1, /*.n_rows =*/ n_rows);
         if (opaque_node) {
             moe_cache_end(opaque_node);
         }

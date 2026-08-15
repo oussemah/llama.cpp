@@ -417,6 +417,10 @@ private:
     // swap explicitly evicts it (see set_prompt_processing())
     bool preserve_moe_cache_session = true;
 
+    // skip preloading the previously-hot experts on swap and let demand-driven
+    // admission fill the pools instead (see set_prompt_processing())
+    bool expert_swap_no_preload = false;
+
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
 

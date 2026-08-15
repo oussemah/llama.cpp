@@ -50,6 +50,11 @@ struct ggml_moe_cache_tensor_desc {
     int64_t n_out;
     int64_t n_expert;
     int32_t type;
+    // expected maximum routed rows per node (n_expert_used x n_tokens) for the
+    // phase this tensor belongs to; used by build_pools so the scratch reserve
+    // leaves room for real dispatch buffers, instead of sizing pools to the
+    // full budget from a tiny synthetic node
+    int64_t n_rows;
 };
 
 enum ggml_moe_cache_mode {
