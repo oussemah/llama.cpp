@@ -512,6 +512,7 @@ struct common_params {
     // at prompt processing time, then swapped back out before decoding
     std::string model_prompt_processing        = ""; // path to the prompt-processing model
     int32_t     prompt_processing_min_tokens   = 2048; // prompts shorter than this are processed with the main model
+    int32_t     prompt_processing_gpu_moe      = 0;    // last N PP expert layers placed in VRAM while PP is active
     bool        expert_trace                   = false; // log expert routing correlation across swaps
 
     std::set<std::string> model_alias;     // model aliases                                                 // NOLINT

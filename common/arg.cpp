@@ -4232,6 +4232,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_PROMPT_PROCESSING_MIN_TOKENS"));
     add_opt(common_arg(
+        {"--prompt-processing-gpu-moe"}, "N",
+        string_format("number of prompt-processing expert layers to allocate in VRAM while the "
+                "prompt-processing model is active. layers are counted from the end of the model, "
+                "like the layers left on GPU by -ncmoe. the first n_layer - N expert layers stay "
+                "on CPU. copied to VRAM at swap-in and released at swap-out "
+                "(default: %d)",
+                params.prompt_processing_gpu_moe),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("prompt-processing-gpu-moe must be non-negative");
+            }
+            params.prompt_processing_gpu_moe = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_PROMPT_PROCESSING_GPU_MOE"));
+    add_opt(common_arg(
         {"--expert-trace"},
         "log the expert routing distribution during decode and prompt processing, "
         "and report the Jaccard overlap / hit rate at each prompt-processing swap. "

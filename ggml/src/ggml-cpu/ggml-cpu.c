@@ -1463,6 +1463,15 @@ UseGgmlGemm2:;
 // 2048-token batch with top-k 6 produces 12288 expert rows
 #define MOE_CACHE_MAX_ROWS 65536
 
+static bool ggml_cpu_moe_trace_debug_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char * env = getenv("GGML_CPU_MOE_TRACE_DEBUG");
+        enabled = env && atoi(env) > 0 ? 1 : 0;
+    }
+    return enabled == 1;
+}
+
 struct mmid_row_mapping {
     int32_t i1;
     int32_t i2;
@@ -1732,6 +1741,56 @@ static void ggml_compute_forward_mul_mat_id_impl(
                 }
                 free(expert_ids_heap);
             }
+        }
+
+        // trace expert routing for every CPU MUL_MAT_ID expert node, even when
+        // the MoE cache is bypassed (e.g. a prompt-processing node above the
+        // cache max-batch). this feeds the expert trace that lets the swap
+        // preload actual prompt-routed experts after the last 4 main-model
+        // prompt tokens. the hook is deliberately independent of the cache
+        // eligibility checks above: prompt-processing weights are served from
+        // host-mapped buffers and the cache itself is disabled during PP, so
+        // requiring allow_moe_cache / buffer usage makes the trace too strict
+        // for the PP path. when a cache node was created, the cache path has
+        // already traced this node via moe_cache_plan, so skip the duplicate.
+        if (ggml_moe_cache.trace_experts && moe_cache_node == NULL &&
+            src0->name[0] != '\0' &&
+            (strstr(src0->name, "_exps") != NULL ||
+             strstr(src0->name, "_chexps") != NULL)) {
+            static int64_t trace_calls = 0;
+            static int64_t trace_rate_left = 20; // first N traced calls logged
+            const bool debug = ggml_cpu_moe_trace_debug_enabled();
+            if (debug && trace_rate_left > 0) {
+                ggml_backend_buffer_t dbg_buf =
+                    src0->view_src ? src0->view_src->buffer : src0->buffer;
+                fprintf(stderr,
+                        "ggml_cpu_moe_trace: call=%lld tensor=%s n_expert_used=%lld n_tokens=%lld allow_moe_cache=%d moe_cache_node=%s src0_buffer=%p host=%d usage=%d\n",
+                        (long long) ++trace_calls,
+                        src0->name,
+                        (long long) ids->ne[0],
+                        (long long) ids->ne[1],
+                        allow_moe_cache ? 1 : 0,
+                        moe_cache_node ? "set" : "null",
+                        (void *) dbg_buf,
+                        dbg_buf ? (int) ggml_backend_buffer_is_host(dbg_buf) : -1,
+                        dbg_buf ? (int) ggml_backend_buffer_get_usage(dbg_buf) : -1);
+                --trace_rate_left;
+            }
+            const size_t n_expert_ids = (size_t) ids->ne[0] * ids->ne[1];
+            int32_t expert_ids_stack[MOE_CACHE_MAX_TOPK];
+            int32_t * expert_ids_heap = n_expert_ids > MOE_CACHE_MAX_TOPK
+                ? (int32_t *) malloc(n_expert_ids * sizeof(int32_t)) : NULL;
+            if (n_expert_ids <= MOE_CACHE_MAX_TOPK || expert_ids_heap) {
+                int32_t * expert_ids = n_expert_ids > MOE_CACHE_MAX_TOPK
+                    ? expert_ids_heap : expert_ids_stack;
+                for (int64_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
+                    for (int id = 0; id < n_ids; ++id) {
+                        expert_ids[iid1*n_ids + id] = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
+                    }
+                }
+                ggml_moe_cache.trace_experts(src0->name, expert_ids, n_ids * ids->ne[1], ids->ne[1]);
+            }
+            free(expert_ids_heap);
         }
 
         // initialize matrix_row_counts
@@ -3454,6 +3513,7 @@ static int ggml_cpu_try_fuse_moe_cache(
             up_weight->ne[1],
             up_weight->ne[2],
             (int32_t)up_weight->type,
+            /*.n_rows =*/ 0,
         };
         struct ggml_moe_cache_tensor_desc gate_desc = {
             gate_weight->name,
@@ -3463,6 +3523,7 @@ static int ggml_cpu_try_fuse_moe_cache(
             gate_weight->ne[1],
             gate_weight->ne[2],
             (int32_t)gate_weight->type,
+            /*.n_rows =*/ 0,
         };
         for (int token = 0; token < n_tokens; token++) {
             for (int id = 0; id < n_ids; id++) {

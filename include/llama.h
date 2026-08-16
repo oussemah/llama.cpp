@@ -1034,6 +1034,11 @@ extern "C" {
     // Returns true on success.
     LLAMA_API bool llama_context_set_prompt_processing_model(struct llama_context * ctx, const char * path_prompt_processing);
 
+    // Set the number of prompt-processing expert layers that should be placed
+    // in VRAM while the prompt-processing model is active. Layers are counted
+    // from the end of the model (0 = keep all prompt-processing experts on CPU).
+    LLAMA_API void llama_context_set_prompt_processing_gpu_moe(struct llama_context * ctx, int32_t n_gpu);
+
     // Switch the expert tensors between the decode model and the prompt-processing model.
     // Rebuilds the compute graph and flushes the MoE expert cache, evicting the
     // current experts from VRAM when enabling. Requires a successful call to

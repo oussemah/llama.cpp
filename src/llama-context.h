@@ -14,6 +14,7 @@
 
 #include <map>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -64,6 +65,10 @@ struct llama_context {
     // returns false on failure
     bool set_prompt_processing_model(const std::string & path);
 
+    // number of prompt-processing expert layers (counted from the end of the
+    // model) to place in VRAM while the prompt-processing model is active
+    void set_prompt_processing_gpu_moe(int32_t n_gpu);
+
     // switch the expert tensors between the decode model and the prompt-processing model
     // triggers a full graph re-reservation, which flushes the MoE expert cache
     // (evicting the current expert weights from VRAM)
@@ -85,7 +90,7 @@ struct llama_context {
         // decode window: experts routed in the last WINDOW_TOKENS decode tokens
         // keyed by (tensor name, expert id)
         struct decode_key {
-            const char * name;
+            std::string name;
             int32_t expert;
             bool operator==(const decode_key & o) const {
                 return name == o.name && expert == o.expert;
@@ -93,8 +98,8 @@ struct llama_context {
         };
         struct decode_key_hash {
             size_t operator()(const decode_key & k) const {
-                return (uintptr_t)k.name * 0x9e3779b97f4a7c15ULL ^
-                    (uint32_t)k.expert;
+                return std::hash<std::string>()(k.name) ^
+                    ((size_t) (uint32_t) k.expert << 1);
             }
         };
         // per graph step accumulator
@@ -420,6 +425,23 @@ private:
     // skip preloading the previously-hot experts on swap and let demand-driven
     // admission fill the pools instead (see set_prompt_processing())
     bool expert_swap_no_preload = false;
+
+    // keep the MoE VRAM cache enabled while the prompt-processing experts are
+    // active. the cache is decode-oriented: prompt nodes with thousands of rows
+    // are usually faster on the stock CPU MUL_MAT_ID path, so PP cache use is
+    // opt-in via LLAMA_EXPERT_SWAP_CACHE=1
+    bool expert_swap_cache = false;
+
+    // last N prompt-processing expert layers placed in VRAM while PP is active
+    int32_t pp_gpu_moe = 0;
+
+    // decode experts resident in the MoE cache before entering prompt
+    // processing, restored by preload when swapping back to decode
+    std::vector<std::vector<int32_t>> expert_swap_decode_hot;
+
+    // actual experts routed by the prompt-processing batches, captured by the
+    // CPU-side trace when the PP MoE cache is bypassed
+    std::vector<std::vector<int32_t>> expert_swap_prompt_hot;
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;

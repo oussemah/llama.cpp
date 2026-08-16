@@ -118,6 +118,11 @@ struct ggml_moe_cache_api {
     void (*preload)(void * session, const struct ggml_moe_cache_tensor_desc * desc,
                     const int32_t * ids, size_t n_ids);
 
+    // wait until all queued fills (including preloads) have completed. callers
+    // use this before decoding after a swap so the first prefill batch does not
+    // race the asynchronous fill worker
+    void (*wait_idle)(void * session);
+
     // register the given tensor shapes and build their expert pools. the swap
     // calls this before preloading, since the demand-driven pool build only
     // fires after a full revisit cycle that a short prompt phase never reaches

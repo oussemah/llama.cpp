@@ -1481,8 +1481,13 @@ private:
                 return false;
             }
 
-            SRV_INF("prompt-processing model '%s' ready (min tokens = %d)\n",
-                    params_base.model_prompt_processing.c_str(), params_base.prompt_processing_min_tokens);
+            if (params_base.prompt_processing_gpu_moe > 0) {
+                llama_context_set_prompt_processing_gpu_moe(ctx_tgt, params_base.prompt_processing_gpu_moe);
+            }
+
+            SRV_INF("prompt-processing model '%s' ready (min tokens = %d, gpu moe layers = %d)\n",
+                    params_base.model_prompt_processing.c_str(), params_base.prompt_processing_min_tokens,
+                    params_base.prompt_processing_gpu_moe);
 
             if (params_base.expert_trace) {
                 if (!llama_context_enable_expert_trace(ctx_tgt)) {

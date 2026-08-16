@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -27,6 +28,15 @@
 // global points at the context that enabled it so the compute-thread hooks can
 // reach the collector that survives the swap
 static llama_context * g_expert_trace_ctx = nullptr;
+
+static bool expert_trace_debug_enabled() {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char * env = getenv("LLAMA_EXPERT_TRACE_DEBUG");
+        enabled = env && atoi(env) > 0 ? 1 : 0;
+    }
+    return enabled == 1;
+}
 
 //
 // llama_context
@@ -300,6 +310,15 @@ llama_context::llama_context(
 
         if (expert_swap_no_preload) {
             LLAMA_LOG_WARN("%s: expert swap preload disabled, starting each phase with a cold MoE cache\n", __func__);
+        }
+    }
+
+    {
+        const char * LLAMA_EXPERT_SWAP_CACHE = getenv("LLAMA_EXPERT_SWAP_CACHE");
+        expert_swap_cache = LLAMA_EXPERT_SWAP_CACHE ? (atoi(LLAMA_EXPERT_SWAP_CACHE) != 0) : expert_swap_cache;
+
+        if (expert_swap_cache) {
+            LLAMA_LOG_WARN("%s: keeping the MoE VRAM cache enabled during prompt-processing swaps (experimental; prompt nodes use the non-fused cache path)\n", __func__);
         }
     }
 
@@ -714,8 +733,16 @@ void llama_context::sched_reserve() {
     const bool moe_cache_eligible = llama_model_has_cacheable_moe_weights(
             model, (llama_moe_cache_mode)cparams.moe_cache_mode,
             cparams.moe_cache_budget_mib, backend_ptrs);
-    const ggml_moe_cache_mode moe_cache_mode = moe_cache_eligible
-        ? (ggml_moe_cache_mode)cparams.moe_cache_mode : GGML_MOE_CACHE_MODE_OFF;
+
+    // the MoE cache is decode-oriented. prompt-processing nodes with thousands
+    // of routed rows are usually faster on the stock CPU MUL_MAT_ID path, so
+    // when the prompt-processing tensors are active the cache session is
+    // disabled unless LLAMA_EXPERT_SWAP_CACHE=1 explicitly opts in
+    const bool pp_cache_bypass = expert_swap && expert_swap->active && !expert_swap_cache;
+    const ggml_moe_cache_mode moe_cache_mode = pp_cache_bypass
+        ? GGML_MOE_CACHE_MODE_OFF
+        : (moe_cache_eligible
+                ? (ggml_moe_cache_mode)cparams.moe_cache_mode : GGML_MOE_CACHE_MODE_OFF);
     const char * moe_cache_requested = "provider";
     switch (cparams.moe_cache_mode) {
         case LLAMA_MOE_CACHE_MODE_OFF:  moe_cache_requested = "off";  break;
@@ -723,9 +750,10 @@ void llama_context::sched_reserve() {
         case LLAMA_MOE_CACHE_MODE_ON:   moe_cache_requested = "on";   break;
         case LLAMA_MOE_CACHE_MODE_UNSPECIFIED: break;
     }
-    LLAMA_LOG_INFO("%s: MoE cache requested=%s resolved=%s\n",
+    LLAMA_LOG_INFO("%s: MoE cache requested=%s resolved=%s%s\n",
             __func__, moe_cache_requested,
-            moe_cache_eligible ? moe_cache_requested : "off");
+            pp_cache_bypass ? "off" : (moe_cache_eligible ? moe_cache_requested : "off"),
+            pp_cache_bypass ? " (prompt-processing bypass)" : "");
 
     sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, cparams.pipeline_parallel, cparams.op_offload));
     ggml_backend_sched_set_moe_cache(
@@ -890,7 +918,41 @@ bool llama_context::set_prompt_processing_model(const std::string & path) {
     LLAMA_LOG_INFO("%s: loaded %zu prompt-processing expert tensors (%.2f MiB)\n",
             __func__, expert_swap->swaps.size(), expert_swap->total_bytes / 1024.0 / 1024.0);
 
+    // re-apply a previously configured PP GPU expert-layer count after a model reload
+    if (pp_gpu_moe > 0) {
+        LLAMA_LOG_INFO("%s: keeping %d prompt-processing expert layer(s) in VRAM\n",
+                __func__, pp_gpu_moe);
+    }
+
+    // the MoE cache still defaults to an 8-token node limit. prompt-processing
+    // batches above that limit bypass the cache entirely, so remind the user to
+    // raise the limit to at least the prompt ubatch size before benchmarking
+    const int default_max_batch = 8;
+    const char * max_batch_env = getenv("GGML_CUDA_MOE_CACHE_MAX_BATCH");
+    const int max_batch = max_batch_env ? atoi(max_batch_env) : default_max_batch;
+    if ((uint32_t) max_batch < cparams.n_ubatch) {
+        LLAMA_LOG_WARN("%s: GGML_CUDA_MOE_CACHE_MAX_BATCH is %d but prompt ubatch is %u; prompt batches will bypass the MoE VRAM cache. set it to at least %u before starting the server\n",
+                __func__, max_batch, cparams.n_ubatch, cparams.n_ubatch);
+    }
+
     return true;
+}
+
+void llama_context::set_prompt_processing_gpu_moe(int32_t n_gpu) {
+    if (n_gpu < 0) {
+        LLAMA_LOG_WARN("%s: invalid prompt-processing GPU layer count %d, ignoring\n",
+                __func__, n_gpu);
+        return;
+    }
+    const int32_t n_layer = (int32_t) model.hparams.n_layer();
+    if (n_gpu > n_layer) {
+        LLAMA_LOG_WARN("%s: prompt-processing GPU layer count %d exceeds model layer count %d, clamping\n",
+                __func__, n_gpu, n_layer);
+        n_gpu = n_layer;
+    }
+    pp_gpu_moe = n_gpu;
+    LLAMA_LOG_INFO("%s: prompt-processing will place the last %d expert layer(s) in VRAM (first %d on CPU)\n",
+            __func__, pp_gpu_moe, n_layer - pp_gpu_moe);
 }
 
 void llama_context::set_prompt_processing(bool enable) {
@@ -959,6 +1021,26 @@ void llama_context::set_prompt_processing(bool enable) {
                         stats.first ? (double) stats.second / stats.first : 0.0);
             }
 
+            // capture the actual prompt-routed experts before the trace state
+            // is cleared: this is what we want to preload after the last 4
+            // main-model prompt tokens, because it reflects the prompt's true
+            // routing rather than the old decode session. keep the vector
+            // completely empty when no prompt routing was observed, so the
+            // fallback to the decode hot set below cannot mistake a vector
+            // of empty per-tensor lists for a usable prompt hot set.
+            expert_swap_prompt_hot.clear();
+            if (!t.prompt_set.empty()) {
+                expert_swap_prompt_hot.assign(expert_swap->swaps.size(), {});
+                for (const auto & key : t.prompt_set) {
+                    for (size_t i = 0; i < expert_swap->swaps.size(); ++i) {
+                        if (strcmp(ggml_get_name(expert_swap->swaps[i].tensor), key.name.c_str()) == 0) {
+                            expert_swap_prompt_hot[i].push_back(key.expert);
+                            break;
+                        }
+                    }
+                }
+            }
+
             t.decode_last_seen.clear();
             t.decode_token_seq = 0;
             t.decode_snapshot.clear();
@@ -977,6 +1059,7 @@ void llama_context::set_prompt_processing(bool enable) {
     std::vector<std::vector<int32_t>> hot(expert_swap->swaps.size());
     if (!expert_swap_no_preload && sched && ggml_moe_cache.hot_get) {
         void * session = ggml_backend_sched_get_moe_cache_session(sched.get());
+        int n_hot_total = 0;
         for (size_t i = 0; i < expert_swap->swaps.size(); ++i) {
             ggml_tensor * t = expert_swap->swaps[i].tensor;
             if (t == nullptr || t->data == nullptr || t->ne[2] <= 0) {
@@ -985,13 +1068,67 @@ void llama_context::set_prompt_processing(bool enable) {
             hot[i].resize((size_t) t->ne[2]);
             const int n = ggml_moe_cache.hot_get(session, t->data, hot[i].data(), hot[i].size());
             hot[i].resize(n > 0 ? (size_t) n : 0);
+            n_hot_total += n;
         }
+        LLAMA_LOG_INFO("%s: hot_get session=%p returned %d resident experts\n",
+                __func__, (void *) session, n_hot_total);
     }
 
     if (enable) {
-        llama_expert_swap_enter(expert_swap.get());
+        // start a fresh prompt-hot capture for the upcoming PP phase
+        expert_swap_prompt_hot.clear();
+        // remember which decode experts are resident so the swap back to decode
+        // can preload them; the PP session is usually cache-off and has no
+        // useful hot set of its own
+        expert_swap_decode_hot = hot;
+        if (pp_gpu_moe > 0) {
+            std::vector<ggml_backend_t> pp_gpu_backends;
+            for (ggml_backend_t backend : backend_ptrs) {
+                if (backend && ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    pp_gpu_backends.push_back(backend);
+                }
+            }
+            if (pp_gpu_backends.empty()) {
+                LLAMA_LOG_WARN("%s: no GPU backend available for prompt-processing expert placement; keeping all experts on CPU\n", __func__);
+            } else {
+                // free the old decode cache session before allocating the PP
+                // GPU buffers so the last-N PP expert layers get the full
+                // cache budget instead of competing with decode-resident pools
+                if (sched) {
+                    void * old_session = ggml_backend_sched_detach_moe_cache_session(sched.get());
+                    if (old_session && ggml_moe_cache.session_destroy) {
+                        ggml_moe_cache.session_destroy(old_session);
+                    }
+                }
+                expert_swap->prepare_gpu(pp_gpu_backends, model.hparams.n_layer(), pp_gpu_moe);
+            }
+        }
+        llama_expert_swap_enter(expert_swap.get(), /*.lock =*/ false);
     } else {
-        llama_expert_swap_exit(expert_swap.get());
+        // prefer the actual prompt-routed experts captured during PP; fall
+        // back to the decode hot set from before PP when no trace is
+        // available. an empty outer vector is not a usable prompt hot set,
+        // so test for at least one non-empty per-tensor expert list before
+        // discarding the decode fallback.
+        bool has_prompt_hot = false;
+        for (const auto & ids : expert_swap_prompt_hot) {
+            if (!ids.empty()) {
+                has_prompt_hot = true;
+                break;
+            }
+        }
+        if (has_prompt_hot) {
+            hot = std::move(expert_swap_prompt_hot);
+            expert_swap_prompt_hot.clear();
+        } else {
+            expert_swap_prompt_hot.clear();
+            if (!expert_swap_decode_hot.empty()) {
+                hot = std::move(expert_swap_decode_hot);
+                expert_swap_decode_hot.clear();
+            }
+        }
+        llama_expert_swap_exit(expert_swap.get(), /*.unlock =*/ false);
+        expert_swap->release_gpu();
     }
 
     // force a full re-reservation with the new expert tensors, and evict the
@@ -1001,6 +1138,15 @@ void llama_context::set_prompt_processing(bool enable) {
     sched_need_reserve = true;
     sched_reserve();
     preserve_moe_cache_session = true;
+
+    // lock / unlock the prompt-processing pages only after the old cache
+    // session has been destroyed: the old session still holds page locks for
+    // its own experts, and those locks are released by the scheduler rebuild
+    if (enable) {
+        expert_swap->lock_pp();
+    } else {
+        expert_swap->unlock_pp();
+    }
 
     // build the expert pools for every swapped tensor, then preload the experts
     // that were hot before the swap from the newly active tensors, so the first
@@ -1016,50 +1162,106 @@ void llama_context::set_prompt_processing(bool enable) {
         ? (int64_t) model.hparams.n_expert_used * (int64_t) cparams.n_ubatch : 0;
     if (sched && ggml_moe_cache.build_pools) {
         void * session = ggml_backend_sched_get_moe_cache_session(sched.get());
-        std::vector<ggml_moe_cache_tensor_desc> descs;
-        descs.reserve(expert_swap->swaps.size());
-        for (size_t i = 0; i < expert_swap->swaps.size(); ++i) {
-            ggml_tensor * t = expert_swap->swaps[i].tensor;
-            if (t == nullptr || t->data == nullptr || t->nb[2] == 0) {
-                continue;
+        if (session) {
+            // the PP cache bypass has no session: prompt-processing runs the
+            // stock CPU MUL_MAT_ID path and there are no VRAM pools to build
+            std::vector<ggml_moe_cache_tensor_desc> descs;
+            descs.reserve(expert_swap->swaps.size());
+            for (size_t i = 0; i < expert_swap->swaps.size(); ++i) {
+                if (expert_swap->swaps[i].pp_gpu) {
+                    continue; // VRAM-resident PP tensors do not use the MoE cache
+                }
+                ggml_tensor * t = expert_swap->swaps[i].tensor;
+                if (t == nullptr || t->data == nullptr || t->nb[2] == 0) {
+                    continue;
+                }
+                descs.push_back({
+                    /*.name        =*/ ggml_get_name(t),
+                    /*.data        =*/ t->data,
+                    /*.expert_size =*/ (size_t) t->nb[2],
+                    /*.n_in        =*/ t->ne[0],
+                    /*.n_out       =*/ t->ne[1],
+                    /*.n_expert    =*/ t->ne[2],
+                    /*.type        =*/ (int32_t) t->type,
+                    /*.n_rows      =*/ n_rows,
+                });
             }
-            descs.push_back({
-                /*.name        =*/ ggml_get_name(t),
-                /*.data        =*/ t->data,
-                /*.expert_size =*/ (size_t) t->nb[2],
-                /*.n_in        =*/ t->ne[0],
-                /*.n_out       =*/ t->ne[1],
-                /*.n_expert    =*/ t->ne[2],
-                /*.type        =*/ (int32_t) t->type,
-                /*.n_rows      =*/ n_rows,
-            });
+            ggml_moe_cache.build_pools(session, descs.data(), descs.size());
         }
-        ggml_moe_cache.build_pools(session, descs.data(), descs.size());
     }
     if (!expert_swap_no_preload && sched && ggml_moe_cache.preload) {
         void * session = ggml_backend_sched_get_moe_cache_session(sched.get());
-        for (size_t i = 0; i < expert_swap->swaps.size(); ++i) {
-            if (hot[i].empty()) {
-                continue;
+        if (session) {
+            int preload_max = 2048;
+            if (const char * env = getenv("LLAMA_EXPERT_SWAP_PRELOAD_MAX")) {
+                const int v = atoi(env);
+                if (v >= 0) {
+                    preload_max = v;
+                }
             }
-            ggml_tensor * t = expert_swap->swaps[i].tensor;
-            if (t == nullptr || t->data == nullptr || t->nb[2] == 0) {
-                continue;
+            int preload_pct = 80;
+            if (const char * env = getenv("LLAMA_EXPERT_SWAP_PRELOAD_PCT")) {
+                const int v = atoi(env);
+                if (v >= 0 && v <= 100) {
+                    preload_pct = v;
+                }
             }
-            ggml_moe_cache_tensor_desc desc = {
-                /*.name        =*/ ggml_get_name(t),
-                /*.data        =*/ t->data,
-                /*.expert_size =*/ (size_t) t->nb[2],
-                /*.n_in        =*/ t->ne[0],
-                /*.n_out       =*/ t->ne[1],
-                /*.n_expert    =*/ t->ne[2],
-                /*.type        =*/ (int32_t) t->type,
-                /*.n_rows      =*/ n_rows,
-            };
-            ggml_moe_cache.preload(session, &desc, hot[i].data(), hot[i].size());
-            n_preloaded += hot[i].size();
+
+            size_t remaining = (size_t) preload_max;
+            size_t n_preload_ids = 0;
+            for (size_t i = 0; i < expert_swap->swaps.size(); ++i) {
+                if (hot[i].empty() || expert_swap->swaps[i].pp_gpu || remaining == 0) {
+                    continue;
+                }
+                ggml_tensor * t = expert_swap->swaps[i].tensor;
+                if (t == nullptr || t->data == nullptr || t->nb[2] == 0) {
+                    continue;
+                }
+                size_t allowed = hot[i].size();
+                allowed = (allowed * (size_t) preload_pct) / 100;
+                allowed = std::min(allowed, remaining);
+                if (allowed == 0) {
+                    continue;
+                }
+                ggml_moe_cache_tensor_desc desc = {
+                    /*.name        =*/ ggml_get_name(t),
+                    /*.data        =*/ t->data,
+                    /*.expert_size =*/ (size_t) t->nb[2],
+                    /*.n_in        =*/ t->ne[0],
+                    /*.n_out       =*/ t->ne[1],
+                    /*.n_expert    =*/ t->ne[2],
+                    /*.type        =*/ (int32_t) t->type,
+                    /*.n_rows      =*/ n_rows,
+                };
+                ggml_moe_cache.preload(session, &desc, hot[i].data(), allowed);
+                n_preloaded += allowed;
+                n_preload_ids += allowed;
+                remaining -= allowed;
+            }
+            LLAMA_LOG_INFO("%s: bounded %s expert preload to %zu expert IDs (max=%d pct=%d%%)\n",
+                    __func__, enable ? "prompt-processing" : "decode",
+                    n_preload_ids, preload_max, preload_pct);
         }
     }
+
+    // do not let the first prefill batch race the asynchronous fill worker:
+    // preloaded experts are only usable as cache hits after their copy has
+    // completed and the slot has been marked valid
+    if (n_preloaded > 0 && sched && ggml_moe_cache.wait_idle) {
+        void * session = ggml_backend_sched_get_moe_cache_session(sched.get());
+        if (session == nullptr) {
+            n_preloaded = 0;
+        } else {
+            LLAMA_LOG_INFO("%s: waiting for %zu %s expert preload fills ...\n",
+                    __func__, n_preloaded, enable ? "prompt-processing" : "decode");
+            const int64_t t_wait_us = ggml_time_us();
+            ggml_moe_cache.wait_idle(session);
+            LLAMA_LOG_INFO("%s: waited %.2f ms for %s expert cache preload\n",
+                    __func__, (ggml_time_us() - t_wait_us) / 1000.0,
+                    enable ? "prompt-processing" : "decode");
+        }
+    }
+
     LLAMA_LOG_INFO("%s: %s expert cache: preloading %zu previously-hot experts%s\n",
             __func__, enable ? "prompt-processing" : "decode", n_preloaded,
             expert_swap_no_preload ? " (disabled)" : "");
@@ -1080,6 +1282,13 @@ void llama_context::expert_trace_experts(
     for (int i = 0; i < n_ids; i++) {
         t.step_experts.insert({tensor_name, ids[i]});
     }
+    static int64_t debug_calls = 0;
+    if (expert_trace_debug_enabled() && debug_calls < 20) {
+        LLAMA_LOG_INFO("%s: expert_trace_experts call=%lld tensor=%s n_ids=%d n_tokens=%lld in_prompt=%d step_tokens=%lld step_experts=%zu\n",
+                __func__, (long long) ++debug_calls, tensor_name, n_ids,
+                (long long) n_tokens, t.in_prompt ? 1 : 0,
+                (long long) t.step_tokens, t.step_experts.size());
+    }
 }
 
 void llama_context::expert_trace_step(bool enter) {
@@ -1088,6 +1297,12 @@ void llama_context::expert_trace_step(bool enter) {
     }
     expert_trace_state & t = *expert_trace;
     std::lock_guard<std::mutex> lock(t.mu);
+    if (expert_trace_debug_enabled()) {
+        LLAMA_LOG_INFO("%s: expert_trace_step(enter=%d): in_prompt=%d step_tokens=%lld step_experts=%zu prompt_tokens=%lld prompt_set=%zu\n",
+                __func__, enter ? 1 : 0, t.in_prompt ? 1 : 0,
+                (long long) t.step_tokens, t.step_experts.size(),
+                (long long) t.prompt_tokens, t.prompt_set.size());
+    }
     if (enter) {
         t.step_experts.clear();
         t.step_tokens = 0;
@@ -1101,6 +1316,7 @@ void llama_context::expert_trace_step(bool enter) {
         for (const auto & key : t.step_experts) {
             t.prompt_set.insert(key);
         }
+        t.step_experts.clear();
         return;
     }
     // decode: roll the window forward, evicting experts last seen more than
@@ -4145,6 +4361,10 @@ void llama_synchronize(llama_context * ctx) {
 
 bool llama_context_set_prompt_processing_model(llama_context * ctx, const char * path_prompt_processing) {
     return ctx->set_prompt_processing_model(path_prompt_processing);
+}
+
+void llama_context_set_prompt_processing_gpu_moe(llama_context * ctx, int32_t n_gpu) {
+    ctx->set_prompt_processing_gpu_moe(n_gpu);
 }
 
 void llama_context_set_prompt_processing(llama_context * ctx, bool enable) {

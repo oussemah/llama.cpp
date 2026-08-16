@@ -1,6 +1,7 @@
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
+#include "ggml-backend-moe-cache.h"
 
 #include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/common.cuh"
@@ -1928,6 +1929,42 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     GGML_TENSOR_BINARY_OP_LOCALS
 
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+
+    // Trace expert routing for CUDA MUL_MAT_ID nodes too. The CPU-side hook in
+    // ggml-cpu.c is not reached for prompt-processing batches that are scheduled
+    // on CUDA, so this is the path that actually sees the PP expert IDs.
+    if (ggml_moe_cache.trace_experts && src0->name &&
+        (strstr(src0->name, "_exps") != NULL ||
+         strstr(src0->name, "_chexps") != NULL)) {
+        // Scheduler copies use names like CUDA0#<original>#0; reduce to the
+        // original tensor name so prompt-hot matching works with swap tensors.
+        std::string canonical_name = src0->name;
+        const char * first_hex = strchr(src0->name, '#');
+        const char * last_hex  = strrchr(src0->name, '#');
+        if (first_hex && last_hex && last_hex > first_hex) {
+            canonical_name.assign(first_hex + 1, last_hex - first_hex - 1);
+        }
+        const int64_t n_ids = ids->ne[0];
+        const int64_t n_tokens = ids->ne[1];
+        const int64_t n_ids_total = n_ids * n_tokens;
+        if (n_ids_total > 0) {
+            cudaStream_t stream = ctx.stream();
+            // ids may be non-contiguous (views into a larger tensor); copy the
+            // raw bytes and then unpack using the tensor strides, matching the
+            // existing CUDA MUL_MAT_ID slow path.
+            std::vector<char> ids_host(ggml_nbytes(ids));
+            std::vector<int32_t> host_ids((size_t) n_ids_total);
+            CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids->data, ids_host.size(), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            for (int64_t iid1 = 0; iid1 < n_tokens; ++iid1) {
+                for (int64_t id = 0; id < n_ids; ++id) {
+                    host_ids[(size_t)(iid1*n_ids + id)] =
+                        *(const int32_t *)(ids_host.data() + iid1*ids->nb[1] + id*ids->nb[0]);
+                }
+            }
+            ggml_moe_cache.trace_experts(canonical_name.c_str(), host_ids.data(), (int) n_ids_total, n_tokens);
+        }
+    }
 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
     if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {

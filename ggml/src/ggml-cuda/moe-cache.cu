@@ -3602,6 +3602,26 @@ static void moe_cache_preload(
     moe_cache_session_leave(session);
 }
 
+static void moe_cache_wait_idle(void * opaque) {
+    moe_cache_session * session = (moe_cache_session *)opaque;
+    if (!session) {
+        return;
+    }
+
+    std::unique_lock<std::mutex> lock(session->mu);
+    session->idle_cv.wait(lock, [&]() {
+        if (session->stopping) {
+            return true;
+        }
+        for (const auto & device_ptr : session->devices) {
+            if (device_ptr->inflight || !device_ptr->queue.empty()) {
+                return false;
+            }
+        }
+        return true;
+    });
+}
+
 // register every prompt-processing expert tensor shape and build the pools for
 // them. the swap calls this before preloading experts, because the demand-driven
 // pool build only fires after a full revisit cycle, which a short prompt phase
@@ -3665,6 +3685,7 @@ void ggml_moe_cache_register(const void * owner) {
     ggml_moe_cache.invalidate = moe_cache_invalidate;
     ggml_moe_cache.hot_get = moe_cache_hot_get;
     ggml_moe_cache.preload = moe_cache_preload;
+    ggml_moe_cache.wait_idle = moe_cache_wait_idle;
     ggml_moe_cache.build_pools = moe_cache_build_pools;
 }
 
