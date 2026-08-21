@@ -3941,7 +3941,7 @@ private:
                     // only the tokens that are not cached are built by the
                     // prompt-processing experts; a mostly-cached prompt is not
                     // worth the swap time
-                    use_pp = slot.task->n_tokens() - slot.n_prompt_tokens_cache >= params_base.prompt_processing_min_tokens;
+                    use_pp = slot.task->n_tokens() - (int32_t) slot.prompt.n_tokens() >= params_base.prompt_processing_min_tokens;
                 }
             }
             if (use_pp != prompt_processing_active) {
@@ -3951,16 +3951,6 @@ private:
                 prompt_processing_active = use_pp;
             }
         }
-
-        // yield to the queue, so we can still handle metrics tasks while decoding
-        // note: the sync is done here too, so that the wait is also covered by the yield
-        int ret = 0;
-        queue_tasks.yield_to_queue([&]() {
-            ret = llama_decode(ctx_tgt, batch_view);
-            if (ret == 0 && has_output) {
-                llama_synchronize(ctx_tgt);
-            }
-        });
 
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
